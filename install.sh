@@ -13,7 +13,7 @@
 #  Скрипт никогда не сохраняет и не выводит в лог ключи, пароли и secret Mihomo.
 # =============================================================================
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 
 # ---- Параметры по умолчанию (можно переопределить переменными окружения) ----
 DEFAULT_HS_URL="https://headscale.tuttamdns.ru"
@@ -101,16 +101,76 @@ ask_choice() {
 yesno() {
   _yq=$1; _yd=${2:-y}
   if [ "$ASSUME_YES" = 1 ] || [ "$HAVE_TTY" != 1 ]; then [ "$_yd" = y ]; return; fi
-  if [ "$_yd" = y ]; then _yh="Д/н"; else _yh="д/Н"; fi
+  if [ "$_yd" = y ]; then _yh="Y/n"; else _yh="y/N"; fi
   while :; do
     printf '%s?%s %s [%s]: ' "$C_Y" "$C_0" "$_yq" "$_yh" >/dev/tty
     _read_tty
     [ -n "$_line" ] || _line=$_yd
+    # Ответы латиницей y/n. «н»/«т» — те же клавиши Y/N в русской раскладке.
     case "$_line" in
-      y|Y|yes|Yes|д|Д|да|Да|ДА) log "ASK   $_yq -> да";  return 0 ;;
-      n|N|no|No|н|Н|нет|Нет|НЕТ) log "ASK   $_yq -> нет"; return 1 ;;
+      y|Y|yes|Yes|YES|н|Н) log "ASK   $_yq -> y"; return 0 ;;
+      n|N|no|No|NO|т|Т)    log "ASK   $_yq -> n"; return 1 ;;
     esac
+    printf '    Введите y или n\n' >/dev/tty
   done
+}
+
+# ---------------------------- Прогресс ---------------------------------------
+# spin_wait PID "Сообщение" [файл] [ожидаемый_размер_байт]
+# Крутит индикатор и счётчик секунд, пока процесс жив; для загрузки показывает объём.
+spin_wait() {
+  _sp_pid=$1; _sp_msg=$2; _sp_file=$3; _sp_total=$4; _sp_t=0
+  while kill -0 "$_sp_pid" 2>/dev/null; do
+    if [ -t 1 ]; then
+      case $((_sp_t % 4)) in 0) _c='|' ;; 1) _c='/' ;; 2) _c='-' ;; *) _c='\' ;; esac
+      _extra=
+      if [ -n "$_sp_file" ] && [ -e "$_sp_file" ]; then
+        if [ -d "$_sp_file" ]; then _sz=$(( $(du -sk "$_sp_file" 2>/dev/null | awk '{print $1+0}') * 1024 ))
+        else _sz=$(wc -c <"$_sp_file" 2>/dev/null | tr -d ' '); fi
+        [ -n "$_sz" ] || _sz=0
+        if [ -n "$_sp_total" ] && [ "$_sp_total" -gt 0 ] 2>/dev/null; then
+          _pct=$(( _sz * 100 / _sp_total )); [ "$_pct" -gt 100 ] && _pct=100
+          _extra=" — $(( _sz / 1048576 ))/$(( _sp_total / 1048576 )) МБ (${_pct}%)"
+        else
+          _extra=" — $(( _sz / 1048576 )) МБ"
+        fi
+      fi
+      printf '\r\033[K    %s %s%s  %dс' "$_c" "$_sp_msg" "$_extra" "$_sp_t"
+    elif [ $((_sp_t % 10)) = 0 ]; then
+      printf '    ... %s (%dс)\n' "$_sp_msg" "$_sp_t"
+    fi
+    sleep 1; _sp_t=$((_sp_t + 1))
+  done
+  [ -t 1 ] && printf '\r\033[K'
+  SPIN_SECONDS=$_sp_t
+}
+
+# tick "Сообщение" секунды — одна строка индикатора для циклов ожидания
+tick() {
+  [ -t 1 ] || { [ $(( $2 % 30 )) = 0 ] && printf '    ... %s (%dс)\n' "$1" "$2"; return 0; }
+  case $(( $2 % 4 )) in 0) _c='|' ;; 1) _c='/' ;; 2) _c='-' ;; *) _c='\' ;; esac
+  printf '\r\033[K    %s %s  %d:%02d' "$_c" "$1" $(( $2 / 60 )) $(( $2 % 60 ))
+}
+tick_clear() { [ -t 1 ] && printf '\r\033[K'; return 0; }
+
+# spin_run "Сообщение" команда [аргументы] — выполнить в фоне с индикатором.
+# Вывод команды сохраняется в $WORK/spin.out; при ошибке показываются последние строки.
+# Перед вызовом можно задать SPIN_FILE (файл/каталог загрузки) и SPIN_TOTAL (байт) — будет показан объём.
+spin_run() {
+  _sr_msg=$1; shift
+  "$@" >"$WORK/spin.out" 2>&1 &
+  _sr_pid=$!
+  spin_wait "$_sr_pid" "$_sr_msg" "$SPIN_FILE" "$SPIN_TOTAL"
+  SPIN_FILE=; SPIN_TOTAL=
+  wait "$_sr_pid"; _sr_rc=$?
+  cat "$WORK/spin.out" >>"$LOG" 2>/dev/null
+  if [ "$_sr_rc" = 0 ]; then
+    ok "$_sr_msg — готово (${SPIN_SECONDS}с)"
+  else
+    err "$_sr_msg — ошибка (код $_sr_rc). Последние строки:"
+    tail -n 8 "$WORK/spin.out" | sed 's/^/    /'
+  fi
+  return "$_sr_rc"
 }
 
 # ask_secret VAR "Вопрос" — ввод без эха, в лог не пишется
@@ -173,15 +233,16 @@ detect_fetch() {
     warn "curl установлен, но не запускается (частый случай после частичного обновления Entware)."
     opkg status curl libcurl libnghttp2 2>/dev/null | $GREP -E '^(Package|Version|Status):' | sed 's/^/    /'
     if yesno "Попробовать доустановить зависимости curl (opkg install libnghttp2 libcurl), без массового upgrade?" y; then
-      opkg update >/dev/null 2>&1
-      opkg install libnghttp2 libcurl >/dev/null 2>&1
+      spin_run "Обновление списка пакетов Entware" opkg update
+      spin_run "Установка libnghttp2 libcurl" opkg install libnghttp2 libcurl
       if curl --version >/dev/null 2>&1; then ok "curl снова работает"; FETCH=curl; return 0; fi
       warn "curl по-прежнему не запускается — использую wget."
     fi
   fi
   if have wget; then FETCH=wget; return 0; fi
   if yesno "Нет ни curl, ни wget. Установить curl через opkg?" y; then
-    opkg update && opkg install curl && FETCH=curl && return 0
+    spin_run "Обновление списка пакетов Entware" opkg update
+    spin_run "Установка curl" opkg install curl && FETCH=curl && return 0
   fi
   die "Нечем скачивать файлы (нет curl/wget)."
 }
@@ -442,7 +503,11 @@ install_opkg() {
     rm -f /opt/sbin/tailscaled /opt/sbin/tailscaled.prev /opt/bin/tailscale.prev "$CONF_DIR/static"
     $GREP -q 'keenetic-tailscale' "$INIT" 2>/dev/null && rm -f "$INIT"
   fi
-  opkg_try install tailscale | tail -n 5 | sed 's/^/    /'
+  rm -rf "$WORK/opkg-dl"; mkdir -p "$WORK/opkg-dl"
+  SPIN_FILE="$WORK/opkg-dl"; SPIN_TOTAL=$_size
+  spin_run "Скачивание и установка пакета tailscale${_size:+ ($(( _size / 1048576 )) МБ)}" \
+    sh -c "opkg --tmp-dir '$WORK/opkg-dl' install tailscale || opkg install tailscale"
+  rm -rf "$WORK/opkg-dl"
   detect_tailscale
   [ -n "$TS" ] && [ -n "$TSD" ] || { err "Пакет tailscale не установился."; return 1; }
   rm -f "$CONF_DIR/static"
@@ -464,10 +529,12 @@ install_static() {
   fi
   _url="https://pkgs.tailscale.com/$TS_TRACK/tailscale_${_ver}_${TS_GOARCH}.tgz"
   info "Источник: $_url"
-  check_space "$(remote_size "$_url")" || return 1
+  _rsize=$(remote_size "$_url")
+  check_space "$_rsize" || return 1
   rm -rf "$WORK/static"; mkdir -p "$WORK/static"
-  fetch "$_url" "$WORK/static/ts.tgz" || { err "Не удалось скачать архив."; return 1; }
-  tar -xzf "$WORK/static/ts.tgz" -C "$WORK/static" || { err "Не удалось распаковать архив."; return 1; }
+  SPIN_FILE="$WORK/static/ts.tgz"; SPIN_TOTAL=$_rsize
+  spin_run "Скачивание tailscale_${_ver}_${TS_GOARCH}.tgz" fetch "$_url" "$WORK/static/ts.tgz" || { err "Не удалось скачать архив."; return 1; }
+  spin_run "Распаковка архива" tar -xzf "$WORK/static/ts.tgz" -C "$WORK/static" || { err "Не удалось распаковать архив."; return 1; }
   rm -f "$WORK/static/ts.tgz"
   _d=$(ls -d "$WORK/static"/tailscale_* 2>/dev/null | head -n1)
   [ -x "$_d/tailscaled" ] && [ -x "$_d/tailscale" ] || { err "В архиве нет бинарников."; return 1; }
@@ -560,9 +627,11 @@ service_stop() {
 wait_daemon() {
   _i=0
   while [ "$_i" -lt 30 ]; do
-    "$TS" status --json --peers=false 2>/dev/null | $GREP -q BackendState && return 0
+    "$TS" status --json --peers=false 2>/dev/null | $GREP -q BackendState && { tick_clear; return 0; }
+    tick "Запуск tailscaled" "$_i"
     sleep 1; _i=$((_i + 1))
   done
+  tick_clear
   return 1
 }
 
@@ -633,9 +702,9 @@ ts_register() {
   if [ "$AUTH_MODE" = key ]; then
     umask 077; printf '%s' "$TS_AUTHKEY" >"$WORK/authkey"; umask 022
     if ver_ge "$TS_VER" 1.60; then
-      "$TS" up "$@" --auth-key="file:$WORK/authkey" --timeout=120s
+      spin_run "Регистрация по pre-auth key" "$TS" up "$@" --auth-key="file:$WORK/authkey" --timeout=120s
     else
-      "$TS" up "$@" --auth-key="$TS_AUTHKEY" --timeout=120s
+      spin_run "Регистрация по pre-auth key" "$TS" up "$@" --auth-key="$TS_AUTHKEY" --timeout=120s
     fi
     _rc=$?; rm -f "$WORK/authkey"; TS_AUTHKEY=
     [ "$_rc" = 0 ] || { err "tailscale up завершился с ошибкой (ключ просрочен/использован/не reusable?)."; return 1; }
@@ -648,14 +717,18 @@ ts_register() {
       if [ "$_shown" = 0 ]; then
         _url=$($GREP -o 'https://[^[:space:]]*/register/[^[:space:]]*' "$WORK/up.out" 2>/dev/null | head -n1)
         [ -n "$_url" ] || _url=$($GREP -o 'https://[^[:space:]]*' "$WORK/up.out" 2>/dev/null | head -n1)
-        [ -n "$_url" ] && { show_register "$_url"; _shown=1; }
+        [ -n "$_url" ] && { tick_clear; show_register "$_url"; _shown=1; }
       fi
       if ! kill -0 "$_up" 2>/dev/null; then
         [ "$(backend_state)" = Running ] && break
+        tick_clear
         err "tailscale up завершился без регистрации:"; sed 's/^/    /' "$WORK/up.out"; return 1
       fi
+      if [ "$_shown" = 0 ]; then tick "Связь с Headscale, получение ссылки регистрации" "$_i"
+      else tick "Ожидание подтверждения на VPS (осталось $(( (900 - _i) / 60 )) мин)" "$_i"; fi
       sleep 2; _i=$((_i + 2))
     done
+    tick_clear
     kill "$_up" 2>/dev/null; wait "$_up" 2>/dev/null
     [ "$(backend_state)" = Running ] || { err "Узел не подтверждён за 15 минут."; return 1; }
   fi
@@ -800,8 +873,7 @@ EOF
   elif [ -f /opt/etc/crontab ]; then
     $GREP -q keenetic-tailscale-watchdog /opt/etc/crontab || echo "*/5 * * * * root $WATCHDOG" >>/opt/etc/crontab
   else
-    info "Устанавливаю пакет cron из Entware для watchdog"
-    opkg_try install cron | tail -n 2 | sed 's/^/    /'
+    spin_run "Установка пакета cron для watchdog" opkg_try install cron
     if [ -f /opt/etc/crontab ]; then
       $GREP -q keenetic-tailscale-watchdog /opt/etc/crontab || echo "*/5 * * * * root $WATCHDOG" >>/opt/etc/crontab
       for _c in /opt/etc/init.d/S*cron*; do [ -x "$_c" ] && "$_c" restart >/dev/null 2>&1; done
@@ -815,11 +887,12 @@ EOF
 create_swap() {
   if [ "$OPT_INTERNAL" = 1 ]; then warn "Entware во внутренней флеш-памяти — swap туда создавать не буду (износ, мало места)."; return 0; fi
   if [ "${SWAP_TOTAL_KB:-0}" -gt 0 ]; then info "Swap уже есть."; return 0; fi
-  have mkswap && have swapon || { opkg_try install swap-utils | tail -n 1 | sed 's/^/    /'; }
+  have mkswap && have swapon || spin_run "Установка swap-utils" opkg_try install swap-utils
   have mkswap && have swapon || { warn "Нет mkswap/swapon — swap не создан."; return 0; }
   ask _swmb "Размер swap-файла, МБ" 256
   [ "$(( _swmb * 1024 + 20480 ))" -lt "$OPT_AVAIL_KB" ] || { warn "Не хватит места на /opt для swap."; return 0; }
-  dd if=/dev/zero of=/opt/swapfile bs=1048576 count="$_swmb" 2>/dev/null && chmod 600 /opt/swapfile &&
+  SPIN_FILE=/opt/swapfile; SPIN_TOTAL=$(( _swmb * 1048576 ))
+  spin_run "Создание swap-файла ${_swmb} МБ" dd if=/dev/zero of=/opt/swapfile bs=1048576 count="$_swmb" && chmod 600 /opt/swapfile &&
     mkswap /opt/swapfile >/dev/null 2>&1 && swapon /opt/swapfile 2>/dev/null || {
       warn "Ядро не приняло swap — файл удалён."; swapoff /opt/swapfile 2>/dev/null; rm -f /opt/swapfile; return 0; }
   cat >/opt/etc/init.d/S01swap <<'EOF'
@@ -866,34 +939,71 @@ load_config() {
 print_summary() {
   detect_tailscale
   _dns=${TS_SELF_DNS:-$TS_HOSTNAME.$TS_DOMAIN}
+  _ip=${TS_SELF_IP:-<IP>}
+
+  # ---- Финальные проверки ----
+  step "Финальная проверка"
+  CHECK_FAIL=0
+  if [ "$(backend_state)" = Running ]; then ok "Tailscale подключён к Headscale ($TS_SELF_IP)"
+  else err "Tailscale не в состоянии Running (${TS_STATE:-?})"; CHECK_FAIL=1; fi
+  scan_ports
+  _sj=$(serve_json)
+  : >"$WORK/links.lst"
+  printf '%s\n' "$SERVICES" >"$WORK/services.lst"
+  while read -r _k _e _t _l; do
+    [ -n "$_k" ] || continue
+    _l=$(echo "$_l" | tr '_' ' ')
+    _tp=${_t##*:}; _st=ok; _why=
+    echo "$_sj" | $GREP -q "\"$_e\"" || { _st=fail; _why="нет правила Serve :$_e"; }
+    if [ "$_st" = ok ]; then
+      if [ "$_k" = http ]; then
+        _code=$(http_code "$_t/")
+        [ "$_code" != 000 ] && [ -n "$_code" ] || { _st=fail; _why="сервис $_t не отвечает"; }
+      else
+        port_listening "$_tp" || { _st=fail; _why="на порту $_tp ничего не слушает"; }
+      fi
+    fi
+    if [ "$_st" = ok ]; then ok "$_l: :$_e → $_t"
+    else err "$_l: $_why"; CHECK_FAIL=1; fi
+    case "$_k" in
+      http) _sfx=/; [ "$_l" = "Mihomo/Zashboard" ] && _sfx=/ui
+            _link="http://$_dns:$_e$_sfx" ;;
+      tcp)  case "$_l" in SSH*) _link="ssh root@$_ip -p $_e" ;; *) _link="$_ip:$_e" ;; esac ;;
+    esac
+    printf '%s|%s|%s\n' "$_st" "$_l" "$_link" >>"$WORK/links.lst"
+  done <"$WORK/services.lst"
+  rm -f "$WORK/services.lst"
+
+  # ---- Сводка ----
   step "Итог"
   {
-    echo "Узел:        $_dns"
-    echo "Tailscale IP: ${TS_SELF_IP:-?}"
-    echo "LAN IP:      $LAN_IP"
-    echo "Tailscale:   $TS_VER ($TS_SOURCE), интерфейс: $TUN_MODE, netfilter: $NF_MODE"
+    echo "Узел:         $_dns"
+    echo "Tailscale IP: $_ip"
+    echo "LAN IP:       $LAN_IP"
+    echo "Tailscale:    $TS_VER ($TS_SOURCE), интерфейс: $TUN_MODE, netfilter: $NF_MODE"
     echo ""
-    echo "Адреса (с устройства, подключённого к вашему Headscale):"
-    echo "$SERVICES" | while read -r _k _e _t _l; do
-      [ -n "$_k" ] || continue
-      _l=$(echo "$_l" | tr '_' ' ')
-      case "$_k" in
-        http) _sfx=/; [ "$_l" = "Mihomo/Zashboard" ] && _sfx=/ui
-              printf '  %s\n      http://%s:%s%s\n' "$_l" "$_dns" "$_e" "$_sfx" ;;
-        tcp)  printf '  %s\n      %s:%s  (или %s:%s)\n' "$_l" "${TS_SELF_IP:-<IP>}" "$_e" "$_dns" "$_e" ;;
-      esac
-    done
+    echo "Проверка с Windows (PowerShell):"
+    echo "  tailscale ping $_ip"
+    echo "$SERVICES" | awk -v ip="$_ip" 'NF{print "  Test-NetConnection " ip " -Port " $2}'
     echo ""
-    echo "Zashboard: в форме подключения укажите HTTP, хост $_dns, порт 8083, путь пустой, secret Mihomo."
-    echo "HTTP через Serve открывайте по ИМЕНИ узла — по IP Serve может вернуть 404."
+    echo "Примечания:"
+    echo "  - HTTP через Serve открывайте по ИМЕНИ узла: по IP Serve может вернуть 404."
+    $GREP -q 'Zashboard' "$WORK/links.lst" &&
+    echo "  - Zashboard: HTTP, хост $_dns, порт 8083, путь пустой, пароль = secret Mihomo."
+    echo "  - Скрипт не проверял доступ из другой сети и работу после перезагрузки."
+    echo "  - Эта сводка сохранена в $SUMMARY_FILE (показать снова: cat $SUMMARY_FILE)"
     echo ""
-    echo "Проверка с Windows:"
-    echo "  tailscale ping ${TS_SELF_IP:-<IP>}"
-    echo "$SERVICES" | awk -v ip="${TS_SELF_IP:-<IP>}" 'NF{print "  Test-NetConnection " ip " -Port " $2}'
+    printf '%s\n' "================================================================"
+    if [ "$CHECK_FAIL" = 0 ]; then echo "  ГОТОВО. Все проверки пройдены. Ссылки на ресурсы:"
+    else echo "  ГОТОВО С ОШИБКАМИ (помечены [!!]). Ссылки на ресурсы:"; fi
+    printf '%s\n' "================================================================"
+    while IFS='|' read -r _st _l _link; do
+      if [ "$_st" = ok ]; then _m='[OK]'; else _m='[!!]'; fi
+      printf '  %s %s\n         %s\n' "$_m" "$_l" "$_link"
+    done <"$WORK/links.lst"
+    printf '%s\n' "================================================================"
   } | tee "$SUMMARY_FILE"
-  say ""
-  say "Сводка сохранена: $SUMMARY_FILE"
-  say "Не подтверждено скриптом: доступ из другой сети и работа после перезагрузки — проверьте вручную."
+  rm -f "$WORK/links.lst"
 }
 
 # ------------------------------- Режимы --------------------------------------
@@ -932,8 +1042,8 @@ cmd_update() {
   step "Обновление Tailscale (сейчас $TS_VER, источник $TS_SOURCE)"
   case "$TS_SOURCE" in
     opkg)
-      opkg update >/dev/null 2>&1
-      opkg_try upgrade tailscale | tail -n 3 | sed 's/^/    /' ;;
+      spin_run "Обновление списка пакетов Entware" opkg update
+      spin_run "Обновление пакета tailscale" opkg_try upgrade tailscale ;;
     static|foreign)
       _new=$(static_latest_version)
       [ -n "$_new" ] || die "Не удалось узнать последнюю версию."
@@ -951,20 +1061,84 @@ cmd_update() {
 }
 
 cmd_uninstall() {
-  detect_tailscale
-  step "Удаление"
-  yesno "Точно удалить Tailscale с роутера? Удалённый доступ через Headscale пропадёт." n || return 0
-  if [ -n "$TS" ] && [ "$TSD_COUNT" -gt 0 ]; then
-    yesno "Сбросить правила Serve?" y && "$TS" serve reset >/dev/null 2>&1
-    yesno "Выполнить logout (узел станет неактивным в Headscale)?" y && "$TS" logout >/dev/null 2>&1
+  detect_tailscale; load_config
+  step "Полное удаление Tailscale из Entware"
+  # Собираем всё, что относится к Tailscale
+  _bins=; for _f in /opt/bin/tailscale /opt/bin/tailscaled /opt/sbin/tailscale /opt/sbin/tailscaled \
+                   /opt/bin/tailscale.prev /opt/sbin/tailscaled.prev /opt/bin/tailscaled.prev; do
+    [ -e "$_f" ] && _bins="$_bins $_f"; done
+  _inits=$($GREP -l 'tailscale' /opt/etc/init.d/S* 2>/dev/null | tr '\n' ' ')
+  _hooks=$(ls -d /opt/etc/ndm/*/*tailscale* 2>/dev/null | tr '\n' ' ')
+  _dirs=; for _d in "$STATE_DIR" /opt/var/lib/tailscale /var/lib/tailscale /opt/var/run/tailscale \
+                   /var/run/tailscale /opt/var/cache/tailscale /opt/var/log/tailscale "$CONF_DIR"; do
+    [ -e "$_d" ] && case " $_dirs " in *" $_d "*) ;; *) _dirs="$_dirs $_d" ;; esac; done
+  _pkg=$(opkg status tailscale 2>/dev/null | sed -n 's/^Version: //p')
+  _opkgtun=0
+  have ndmc && ndmc -c "show interface OpkgTun0" 2>/dev/null | $GREP -q 'id: OpkgTun0' && _opkgtun=1
+  _swap=0; [ -f /opt/etc/init.d/S01swap ] && $GREP -q '/opt/swapfile' /opt/etc/init.d/S01swap && _swap=1
+
+  say "    Будет удалено:"
+  [ -n "$_pkg" ]   && say "      пакет opkg:     tailscale $_pkg"
+  [ -n "$_bins" ]  && say "      бинарники:     $_bins"
+  [ -n "$_inits" ] && say "      автозапуск:     $_inits"
+  [ -n "$_hooks" ] && say "      хуки KeeneticOS: $_hooks"
+  [ -n "$_dirs" ]  && say "      данные/настройки:$_dirs"
+  [ -n "$TSD_PIDS" ] && say "      процессы:       tailscaled ($TSD_PIDS), интерфейс tailscale0, правила Serve"
+  say "      watchdog и записи cron keenetic-tailscale, лог $LOG"
+  [ "$_opkgtun" = 1 ] && say "      (по вопросу) интерфейс OpkgTun0 в KeeneticOS"
+  [ "$_swap" = 1 ]    && say "      (по вопросу) swap-файл /opt/swapfile"
+  _sdirs=$(echo "$_dirs" | tr ' ' '\n' | $GREP -v "^$CONF_DIR\$" | tr '\n' ' ' | tr -d ' ')
+  if [ -z "$_pkg$_bins$_inits$_sdirs$TSD_PIDS" ]; then
+    rm -rf "$CONF_DIR"; ok "Tailscale не найден — удалять нечего."; return 0
   fi
-  service_stop
-  if [ "$TS_SOURCE" = opkg ]; then opkg remove tailscale | tail -n 2 | sed 's/^/    /'
-  else rm -f /opt/sbin/tailscaled /opt/bin/tailscale /opt/sbin/tailscaled.prev /opt/bin/tailscale.prev "$INIT"; fi
+  [ "$OVER_TS" = 1 ] && warn "Вы подключены через Tailscale: SSH-сессия оборвётся, но удаление завершится в фоне (лог: $LOG)."
+  if [ "$UNINSTALL_CONFIRM" != 1 ]; then
+    yesno "Полностью удалить Tailscale? Удалённый доступ через Headscale к этому роутеру пропадёт" n || { info "Отменено."; return 0; }
+  fi
+  _rm_opkgtun=0; [ "$_opkgtun" = 1 ] && yesno "Удалить интерфейс OpkgTun0 из конфигурации KeeneticOS?" y && _rm_opkgtun=1
+  _rm_swap=0;    [ "$_swap" = 1 ]    && yesno "Удалить swap-файл /opt/swapfile, созданный этим скриптом?" y && _rm_swap=1
+
+  if [ -n "$TS" ] && [ -n "$TSD_PIDS" ]; then
+    "$TS" serve reset >/dev/null 2>&1 && ok "Правила Serve сброшены"
+    spin_run "Выход из Headscale (logout)" "$TS" logout
+  fi
+  spin_run "Остановка tailscaled" service_stop
+  [ -n "$TSD" ] && "$TSD" --cleanup >/dev/null 2>&1   # убирает маршруты/правила iptables, если они были
+  ip link delete tailscale0 >/dev/null 2>&1
+  if [ -n "$_pkg" ]; then
+    spin_run "Удаление пакета tailscale (opkg)" opkg remove tailscale ||
+      spin_run "Принудительное удаление пакета tailscale" opkg remove --force-depends tailscale
+  fi
+  [ -n "$_bins" ]  && rm -f $_bins
+  [ -n "$_inits" ] && rm -f $_inits
+  [ -n "$_hooks" ] && rm -rf $_hooks
   rm -f "$WATCHDOG" /opt/etc/cron.5mins/keenetic-tailscale-watchdog
   [ -f /opt/etc/crontab ] && sed -i '/keenetic-tailscale-watchdog/d' /opt/etc/crontab
-  yesno "Удалить состояние ($STATE_DIR) и настройки скрипта ($CONF_DIR)?" n && rm -rf "$STATE_DIR" "$CONF_DIR"
-  ok "Удалено. На VPS удалите узел: sudo headscale nodes list; sudo headscale nodes delete -i <ID>"
+  if [ "$_rm_opkgtun" = 1 ]; then
+    ndmc -c "no interface OpkgTun0" >/dev/null 2>&1 && ndmc -c "system configuration save" >/dev/null 2>&1 &&
+      ok "Интерфейс OpkgTun0 удалён из KeeneticOS" || warn "Не удалось удалить OpkgTun0 — удалите в веб-интерфейсе вручную."
+  fi
+  if [ "$_rm_swap" = 1 ]; then
+    swapoff /opt/swapfile 2>/dev/null; rm -f /opt/swapfile /opt/etc/init.d/S01swap; ok "Swap-файл удалён"
+  fi
+  # shellcheck disable=SC2086
+  [ -n "$_dirs" ] && rm -rf $_dirs
+  LOG_READY=; rm -f "$LOG"
+
+  # Проверка, что ничего не осталось
+  _left=
+  pidof tailscaled >/dev/null 2>&1 && _left="$_left процесс-tailscaled"
+  for _f in /opt/bin/tailscale /opt/bin/tailscaled /opt/sbin/tailscale /opt/sbin/tailscaled; do [ -e "$_f" ] && _left="$_left $_f"; done
+  $GREP -l 'tailscale' /opt/etc/init.d/S* >/dev/null 2>&1 && _left="$_left init-скрипт"
+  opkg status tailscale 2>/dev/null | $GREP -q '^Package' && _left="$_left пакет-opkg"
+  ip link show tailscale0 >/dev/null 2>&1 && _left="$_left tailscale0"
+  if [ -z "$_left" ]; then ok "Tailscale полностью удалён из Entware."
+  else warn "Остались:$_left"; fi
+  say ""
+  say "    Пакет cron (если ставился для watchdog) оставлен — он может использоваться другими программами."
+  say "    На VPS удалите узел из Headscale:"
+  say "      sudo headscale nodes list"
+  say "      sudo headscale nodes delete -i <ID>"
 }
 
 cmd_serve() {
@@ -1060,7 +1234,7 @@ cmd_install() {
 
   INSTALL_METHOD=none
   if [ "$DO_INSTALL" = 1 ]; then
-    opkg update >/dev/null 2>&1 || warn "opkg update завершился с ошибкой (время? интернет? репозиторий?)"
+    spin_run "Обновление списка пакетов Entware" opkg update || warn "opkg update завершился с ошибкой (время? интернет? репозиторий?)"
     _avail=$(opkg info tailscale 2>/dev/null | sed -n 's/^Version: *//p' | head -n1)
     _avail_v=$(echo "$_avail" | sed 's/-.*//')
     say "    Entware: ${_avail:-пакета tailscale нет}"
@@ -1177,13 +1351,16 @@ usage() {
   cat <<EOF
 keenetic-tailscale $SCRIPT_VERSION
 Использование: sh install.sh [команда]
-  install    установка и настройка (по умолчанию)
+  (без команды)  установка; если Tailscale уже стоит — меню
+  install    установка и настройка
   serve      перенастроить только проброс сервисов (Tailscale Serve)
   status     краткое состояние
   doctor     полная диагностика без секретов (для отправки в поддержку/нейросети)
   update     обновить Tailscale (opkg или статическая сборка) с откатом при сбое
-  uninstall  удалить Tailscale и настройки
-Переменные: HS_URL, HS_USER, TS_DOMAIN, TS_AUTHKEY, ASSUME_YES=1, TS_TRACK=stable|unstable
+  uninstall  полностью удалить Tailscale из Entware (пакет, бинарники, автозапуск, данные, watchdog)
+Через curl:  curl -fsSL <url>/install.sh | sh -s -- uninstall
+Переменные: HS_URL, HS_USER, TS_DOMAIN, TS_AUTHKEY, ASSUME_YES=1, TS_TRACK=stable|unstable,
+            UNINSTALL_CONFIRM=1 (удаление без вопроса подтверждения)
 EOF
 }
 
@@ -1208,13 +1385,30 @@ main() {
   check_session
   # Если сессия идёт через Tailscale, обрыв SSH не должен убивать скрипт посреди установки
   [ "$OVER_TS" = 1 ] && trap '' HUP
-  case "${1:-install}" in
+  # Без аргументов и с уже установленным Tailscale — показать меню (удобно при запуске через curl | sh)
+  _cmd=$1
+  if [ -z "$_cmd" ] && [ "$HAVE_TTY" = 1 ] && [ "$ASSUME_YES" != 1 ] &&
+     { [ -x /opt/bin/tailscale ] || [ -x /opt/sbin/tailscaled ] || [ -x /opt/bin/tailscaled ]; }; then
+    say ""
+    say "Tailscale уже установлен на этом роутере. Что сделать?"
+    say "    1) Установить / перенастроить"
+    say "    2) Перенастроить только проброс сервисов (Serve)"
+    say "    3) Показать состояние"
+    say "    4) Обновить Tailscale"
+    say "    5) Полностью удалить Tailscale из Entware"
+    say "    6) Диагностика"
+    say "    0) Выход"
+    ask_choice _mi "Пункт" 1 "0 1 2 3 4 5 6"
+    case "$_mi" in 1) _cmd=install ;; 2) _cmd=serve ;; 3) _cmd=status ;; 4) _cmd=update ;;
+                   5) _cmd=uninstall ;; 6) _cmd=doctor ;; 0) cleanup; exit 0 ;; esac
+  fi
+  case "${_cmd:-install}" in
     install)   detect_fetch; cmd_install ;;
     serve)     cmd_serve ;;
     status)    cmd_status ;;
     doctor)    detect_fetch; cmd_doctor ;;
     update)    detect_fetch; cmd_update ;;
-    uninstall) cmd_uninstall ;;
+    uninstall|purge|remove) cmd_uninstall ;;
     help|-h|--help) usage ;;
     *) usage; cleanup; exit 1 ;;
   esac
