@@ -16,7 +16,11 @@ curl -fsSL https://raw.githubusercontent.com/AleKras-93/remote-access-to-routers
 wget -qO /tmp/kts.sh https://raw.githubusercontent.com/AleKras-93/remote-access-to-routers/master/install.sh && sh /tmp/kts.sh
 ```
 
-Вопросы задаются в терминале даже при запуске через `| sh` (скрипт читает ответы из `/dev/tty`). До подтверждения плана скрипт ничего не меняет.
+Вопросы задаются в терминале даже при запуске через `| sh` (скрипт читает ответы из `/dev/tty`). Ответы «да/нет» вводятся латиницей: `y` или `n` (Enter — значение по умолчанию, оно выделено заглавной буквой: `[Y/n]`). До подтверждения плана скрипт ничего не меняет. Скачивание и установка пакетов, запуск службы и ожидание регистрации сопровождаются индикатором с таймером и объёмом загрузки, так что видно, что процесс не завис.
+
+В конце скрипт проверяет, что Tailscale подключён, правила Serve созданы и каждый локальный сервис отвечает, и последним блоком выводит список ссылок на все проброшенные ресурсы с отметкой `[OK]` или `[!!]`. Этот же список сохраняется в `/opt/etc/keenetic-tailscale/summary.txt`.
+
+Если Tailscale уже установлен, та же команда без аргументов показывает меню: перенастроить, Serve, состояние, обновление, полное удаление, диагностика.
 
 Другие команды:
 
@@ -25,10 +29,18 @@ sh /tmp/kts.sh status      # краткое состояние
 sh /tmp/kts.sh serve       # перенастроить только пробросы сервисов
 sh /tmp/kts.sh doctor      # диагностика без секретов (удобно отправить нейросети)
 sh /tmp/kts.sh update      # обновить Tailscale с откатом при сбое
-sh /tmp/kts.sh uninstall   # удалить
+sh /tmp/kts.sh uninstall   # полностью удалить Tailscale из Entware
 ```
 
-Переменные окружения: `HS_URL`, `HS_USER`, `TS_DOMAIN`, `TS_AUTHKEY`, `ASSUME_YES=1`, `TS_TRACK=stable|unstable`.
+Полное удаление одной командой:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AleKras-93/remote-access-to-routers/master/install.sh | sh -s -- uninstall
+```
+
+Удаляются: правила Serve, регистрация (logout), процесс и интерфейс `tailscale0`, пакет opkg `tailscale`, бинарники в `/opt/bin` и `/opt/sbin` (включая статическую сборку и `.prev`), все init-скрипты с tailscale, хуки `/opt/etc/ndm/*/*tailscale*`, состояние (`/opt/var/lib/tailscale` и др.), watchdog и запись cron, настройки и лог скрипта. Отдельным вопросом — интерфейс `OpkgTun0` (если оставил TailScaleKeen) и swap-файл, созданный скриптом. Пакет `cron` не удаляется. После удаления скрипт проверяет, что ничего не осталось, и напоминает команду удаления узла на VPS.
+
+Переменные окружения: `HS_URL`, `HS_USER`, `TS_DOMAIN`, `TS_AUTHKEY`, `ASSUME_YES=1`, `TS_TRACK=stable|unstable`, `UNINSTALL_CONFIRM=1` (удаление без вопроса).
 
 ## Что делает скрипт
 
