@@ -35,6 +35,9 @@ WORK=/opt/tmp/keenetic-tailscale
 INIT=/opt/etc/init.d/S06tailscaled
 STATE_DIR=/opt/var/lib/tailscale
 WATCHDOG=/opt/bin/keenetic-tailscale-watchdog
+LAN_HELPER=/opt/bin/keenetic-tailscale-lan-refresh
+LAN_RULES=$CONF_DIR/lan-serve-rules
+LAN_CRON_MARK='# keenetic-tailscale-lan-refresh'
 
 export PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -79,7 +82,7 @@ ask() {
     [ -n "$_ad" ] || die "Нет ответа на «$_aq» в неинтерактивном режиме. Задайте значение переменной окружения."
     eval "$_av=\$_ad"; log "ASK   $_aq -> $_ad (по умолчанию)"; return 0
   fi
-  if [ -n "$_ad" ]; then printf '%s?%s %s [%s]: ' "$C_Y" "$C_0" "$_aq" "$_ad" >/dev/tty
+  if [ -n "$_ad" ]; then printf '%s?%s %s [%s%s%s — Enter]: ' "$C_Y" "$C_0" "$_aq" "$C_G" "$_ad" "$C_0" >/dev/tty
   else printf '%s?%s %s: ' "$C_Y" "$C_0" "$_aq" >/dev/tty; fi
   _read_tty
   [ -n "$_line" ] || _line=$_ad
@@ -101,9 +104,9 @@ ask_choice() {
 yesno() {
   _yq=$1; _yd=${2:-y}
   if [ "$ASSUME_YES" = 1 ] || [ "$HAVE_TTY" != 1 ]; then [ "$_yd" = y ]; return; fi
-  if [ "$_yd" = y ]; then _yh="Y/n"; else _yh="y/N"; fi
+  if [ "$_yd" = y ]; then _yh="${C_G}Y${C_0}/n"; else _yh="y/${C_G}N${C_0}"; fi
   while :; do
-    printf '%s?%s %s [%s]: ' "$C_Y" "$C_0" "$_yq" "$_yh" >/dev/tty
+    printf '%s?%s %s [%s — Enter]: ' "$C_Y" "$C_0" "$_yq" "$_yh" >/dev/tty
     _read_tty
     [ -n "$_line" ] || _line=$_yd
     # Ответы латиницей y/n. «н»/«т» — те же клавиши Y/N в русской раскладке.
@@ -789,6 +792,27 @@ choose_services() {
     if port_listening "$_p"; then say "      ${C_G}●${C_0} $_p  ($(port_prog "$_p"))"; else say "      ○ $_p  (не слушается)"; fi
   done
 
+  say "    ${C_G}1) Простой — Keenetic, XKeenUI, SSH Entware и Zashboard (рекомендуется)${C_0}"
+  say "    2) Ручной — выбрать отдельные сервисы и дополнительные порты"
+  ask_choice _service_mode "Режим выбора сервисов" 1 "1 2"
+  if [ "$_service_mode" = 1 ]; then
+    _simple_ssh=${_ssh_entware:-222}
+    while :; do
+      ask _simple_ssh "Локальный порт SSH Entware" "$_simple_ssh"
+      valid_port "$_simple_ssh" && break
+      warn "Порт — число от 1 до 65535"
+      { [ "$ASSUME_YES" = 1 ] || [ "$HAVE_TTY" != 1 ]; } && return 1
+    done
+    SERVICES="http 8081 http://$(port_target_host 80):80 Keenetic
+http 8082 http://$(port_target_host 1000):1000 XKeenUI
+tcp 2222 tcp://$(port_target_host "$_simple_ssh"):$_simple_ssh SSH_Entware
+http 8083 http://$(port_target_host 9090):9090 Mihomo/Zashboard"
+    for _p in 80 1000 "$_simple_ssh" 9090; do
+      port_listening "$_p" || warn "Порт $_p сейчас не слушается; правило будет создано заранее."
+    done
+    return 0
+  fi
+
   _svc() { # kind default_local ext label default_yesno
     _lp=$2
     if port_listening "$_lp"; then _dflt=$5; else _dflt=n; fi
@@ -859,6 +883,163 @@ apply_services() {
   done <"$WORK/services.lst"
   rm -f "$WORK/services.lst"
 }
+
+# Keep ownership per exact Serve port and target. The helper updates one rule
+# at a time and records progress only after a successful change.
+write_lan_helper() {
+  cat >"$LAN_HELPER" <<'LAN_HELPER_EOF'
+#!/bin/sh
+PATH=/opt/sbin:/opt/bin:/usr/bin:/usr/sbin:/bin:/sbin
+export PATH
+rules=/opt/etc/keenetic-tailscale/lan-serve-rules
+log=/opt/var/log/keenetic-tailscale-lan-refresh.log
+lock=/tmp/keenetic-tailscale-lan-refresh.lock
+ts=$(command -v tailscale)
+[ -n "$ts" ] || exit 1
+[ -s "$rules" ] || exit 0
+if ! mkdir "$lock" 2>/dev/null; then
+  owner=$(cat "$lock/pid" 2>/dev/null)
+  [ -n "$owner" ] || exit 0
+  kill -0 "$owner" 2>/dev/null && exit 0
+  rm -f "$lock/pid"
+  rmdir "$lock" 2>/dev/null || exit 0
+  mkdir "$lock" 2>/dev/null || exit 0
+fi
+trap 'rm -f "$lock/pid"; rmdir "$lock" 2>/dev/null' EXIT HUP INT TERM
+echo $$ >"$lock/pid"
+new=$(ip -4 addr show dev br0 2>/dev/null | awk '$1=="inet"{split($2,a,"/");print a[1];exit}')
+[ -n "$new" ] || exit 0
+while read -r kind ext localport old; do
+  [ -n "$kind" ] || continue
+  [ "$old" != "$new" ] || continue
+  json=$("$ts" serve status --json 2>/dev/null) || exit 1
+  if [ "$kind" = http ]; then
+    target=$(printf '%s' "$json" | /opt/bin/jq -er --arg p ":$ext" '[.Web // {} | to_entries[] | select(.key | endswith($p)) | .value.Handlers["/"].Proxy] | if length == 1 and .[0] != null then .[0] else error("mapping") end' 2>/dev/null) || { echo "missing or ambiguous http :$ext" >>"$log"; continue; }
+    case "$target" in "http://$old:$localport") ;; "http://$new:$localport") old=$new ;; *) echo "conflict http :$ext" >>"$log"; continue ;; esac
+    [ "$old" = "$new" ] || "$ts" serve --bg --http="$ext" "http://$new:$localport" >>"$log" 2>&1 || continue
+  else
+    target=$(printf '%s' "$json" | /opt/bin/jq -er --arg p "$ext" '.TCP[$p].TCPForward' 2>/dev/null) || { echo "missing tcp :$ext" >>"$log"; continue; }
+    case "$target" in "$old:$localport") ;; "$new:$localport") old=$new ;; *) echo "conflict tcp :$ext" >>"$log"; continue ;; esac
+    [ "$old" = "$new" ] || "$ts" serve --bg --tcp="$ext" "tcp://$new:$localport" >>"$log" 2>&1 || continue
+  fi
+  awk -v k="$kind" -v e="$ext" -v n="$new" 'BEGIN{OFS=" "} $1==k && $2==e {$4=n} {print}' "$rules" >"$rules.tmp" && mv "$rules.tmp" "$rules"
+done <"$rules"
+LAN_HELPER_EOF
+  chmod 755 "$LAN_HELPER"
+}
+
+# Select the spool of the running Entware daemon; never assume /opt/etc/crontab
+# is consumed by BusyBox crond.
+lan_crontab() {
+  case "$LAN_CRON" in
+    busybox) /opt/bin/busybox crontab -c /opt/var/spool/cron/crontabs "$@" ;;
+    vixie) /opt/bin/crontab "$@" ;;
+    *) return 1 ;;
+  esac
+}
+detect_lan_cron() {
+  LAN_CRON=; _busy_pid=; _vixie_exe=
+  for _pid in $(pidof crond cron 2>/dev/null); do
+    _exe=$(readlink "/proc/$_pid/exe" 2>/dev/null)
+    case "$_exe" in
+      /opt/bin/busybox) [ -z "$_busy_pid" ] || return 1; _busy_pid=$_pid ;;
+      /opt/sbin/cron|/opt/sbin/cron-vixie|/opt/sbin/crond|/opt/sbin/crond-cronie) [ -z "$_vixie_exe" ] || return 1; _vixie_exe=$_exe ;;
+    esac
+  done
+  if [ -n "$_busy_pid" ] && [ -n "$_vixie_exe" ]; then
+    # Both daemons must use the Entware default spool. Refuse a custom
+    # BusyBox -c directory or unconfirmed Vixie paths.
+    _args=$(tr '\000' ' ' <"/proc/$_busy_pid/cmdline" 2>/dev/null) || return 1
+    case " $_args " in *' -c'*) return 1 ;; esac
+    command -v strings >/dev/null 2>&1 || return 1
+    strings "$_vixie_exe" 2>/dev/null | $GREP -Fxq /opt/var/spool/cron/crontabs || return 1
+    strings /opt/bin/crontab-vixie 2>/dev/null | $GREP -Fxq /opt/var/spool/cron/crontabs || return 1
+    _busy_table=$(/opt/bin/busybox crontab -c /opt/var/spool/cron/crontabs -l 2>/dev/null) || return 1
+    _vixie_table=$(/opt/bin/crontab -l 2>/dev/null) || return 1
+    [ "$_busy_table" = "$_vixie_table" ] || return 1
+    LAN_CRON=busybox
+    warn "Работают два cron с общим расписанием; задача защищена блокировкой."
+  elif [ -n "$_busy_pid" ]; then LAN_CRON=busybox
+  elif [ -n "$_vixie_exe" ]; then LAN_CRON=vixie
+  fi
+  [ -n "$LAN_CRON" ]
+}
+
+configure_lan_refresh() (
+  [ -n "$SERVICES" ] || return 0
+  if [ ! -x /opt/bin/jq ]; then
+    spin_run "Установка jq для обновления Serve" opkg_try install jq || { warn "Автообновление LAN не настроено: jq недоступен."; return 0; }
+  fi
+  [ -x /opt/bin/jq ] || { warn "Автообновление LAN не настроено: jq недоступен."; return 0; }
+  detect_lan_cron || { warn "Не удалось однозначно определить работающий cron; автообновление LAN не включено."; return 0; }
+  _lock=/tmp/keenetic-tailscale-lan-refresh.lock
+  mkdir "$_lock" 2>/dev/null || { warn "Обновление LAN уже выполняется; повторите настройку Serve."; return 0; }
+  echo $$ >"$_lock/pid"
+  trap 'rm -f "$_lock/pid"; rmdir "$_lock" 2>/dev/null' EXIT
+  _json=$(serve_json) || { warn "Не удалось прочитать Serve."; return 0; }
+  _legacy=0
+  if [ -f /opt/bin/serve-lan-refresh.sh ] &&
+     [ -f /opt/var/lib/serve-lan-refresh/last-ip ] &&
+     $GREP -q 'Update the four known Tailscale Serve destinations' /opt/bin/serve-lan-refresh.sh &&
+     lan_crontab -l 2>/dev/null | $GREP -Fxq '* * * * * /bin/sh /opt/bin/serve-lan-refresh.sh >> /tmp/serve-lan-refresh.log 2>&1'; then
+    _legacy=1
+  fi
+  : >"$WORK/lan-rules"
+  [ -f "$LAN_RULES" ] && cat "$LAN_RULES" >"$WORK/lan-rules"
+  printf '%s\n' "$SERVICES" >"$WORK/lan-services"
+  while read -r _rk _re _rt _rl; do
+    [ -n "$_rk" ] || continue
+    _rh=${_rt#*://}; _rp=${_rh##*:}; _rh=${_rh%:*}
+    [ "$_rh" = "$LAN_IP" ] || continue
+    # Never adopt an unrelated existing rule just because its target matches.
+    if ! printf '%s\n' "$SERVE_DONE" | awk -v k="$_rk" -v e="$_re" '$1==k && $2==e{found=1} END{exit !found}' &&
+       ! awk -v k="$_rk" -v e="$_re" -v p="$_rp" '$1==k && $2==e && $3==p{found=1} END{exit !found}' "$WORK/lan-rules"; then
+      [ "$_legacy" = 1 ] || continue
+      case "$_rk:$_re:$_rp" in http:8081:80|http:8082:1000|http:8083:9090|tcp:2222:22) ;; *) continue ;; esac
+    fi
+    if [ "$_rk" = http ]; then
+      _actual=$(printf '%s' "$_json" | /opt/bin/jq -er --arg p ":$_re" '[.Web // {} | to_entries[] | select(.key | endswith($p)) | .value.Handlers["/"].Proxy] | if length == 1 and .[0] != null then .[0] else error("mapping") end' 2>/dev/null) || continue
+      [ "$_actual" = "http://$_rh:$_rp" ] || continue
+    else
+      _actual=$(printf '%s' "$_json" | /opt/bin/jq -er --arg p "$_re" '.TCP[$p].TCPForward' 2>/dev/null) || continue
+      [ "$_actual" = "$_rh:$_rp" ] || continue
+    fi
+    awk -v k="$_rk" -v e="$_re" '!($1==k && $2==e)' "$WORK/lan-rules" >"$WORK/lan-rules.tmp"
+    mv "$WORK/lan-rules.tmp" "$WORK/lan-rules"
+    printf '%s %s %s %s\n' "$_rk" "$_re" "$_rp" "$_rh" >>"$WORK/lan-rules"
+  done <"$WORK/lan-services"
+  [ -s "$WORK/lan-rules" ] || { warn "Нет подходящих правил Serve для отслеживания LAN."; return 0; }
+  if [ "$_legacy" = 1 ]; then
+    for _entry in 'http 8081 80' 'http 8082 1000' 'http 8083 9090' 'tcp 2222 22'; do
+      if ! awk -v entry="$_entry" -v ip="$LAN_IP" '($1" "$2" "$3)==entry && $4==ip{found=1} END{exit !found}' "$WORK/lan-rules"; then
+        warn "Тестовый механизм оставлен: для перехода выберите все четыре существующих правила."
+        return 0
+      fi
+    done
+  fi
+  write_lan_helper
+  cp "$WORK/lan-rules" "$LAN_RULES"
+  chmod 600 "$LAN_RULES"
+  if ! lan_crontab -l >"$WORK/lan-crontab" 2>"$WORK/lan-crontab.err"; then
+    # Proceed only when the scheduler explicitly reports an absent crontab.
+    if [ "$LAN_CRON" = busybox ] && [ ! -e /opt/var/spool/cron/crontabs/root ]; then
+      : >"$WORK/lan-crontab"
+    elif [ "$LAN_CRON" = vixie ] && LC_ALL=C $GREP -qi 'no crontab for' "$WORK/lan-crontab.err"; then
+      : >"$WORK/lan-crontab"
+    else
+      warn "Не удалось прочитать расписание root; задания cron не менялись."
+      return 0
+    fi
+  fi
+  awk -v line="* * * * * /bin/sh $LAN_HELPER $LAN_CRON_MARK" -v legacy="$_legacy" '
+    $0 == line {next}
+    legacy == 1 && $0 == "* * * * * /bin/sh /opt/bin/serve-lan-refresh.sh >> /tmp/serve-lan-refresh.log 2>&1" {next}
+    {print}
+  ' "$WORK/lan-crontab" >"$WORK/lan-crontab.new"
+  printf '* * * * * /bin/sh %s %s\n' "$LAN_HELPER" "$LAN_CRON_MARK" >>"$WORK/lan-crontab.new"
+  lan_crontab "$WORK/lan-crontab.new" || { warn "Не удалось установить cron для обновления LAN."; return 0; }
+  ok "Обновление LAN-адресов Serve включено раз в минуту."
+)
 
 # ------------------------------ Прочее ---------------------------------------
 install_watchdog() {
@@ -1113,6 +1294,11 @@ cmd_uninstall() {
   [ -n "$_inits" ] && rm -f $_inits
   [ -n "$_hooks" ] && rm -rf $_hooks
   rm -f "$WATCHDOG" /opt/etc/cron.5mins/keenetic-tailscale-watchdog
+  if detect_lan_cron && lan_crontab -l >"$WORK/lan-crontab" 2>/dev/null; then
+    awk -v line="* * * * * /bin/sh $LAN_HELPER $LAN_CRON_MARK" '$0 != line {print}' "$WORK/lan-crontab" >"$WORK/lan-crontab.new"
+    lan_crontab "$WORK/lan-crontab.new" || warn "Не удалось удалить задачу обновления LAN из cron."
+  fi
+  rm -f "$LAN_HELPER"
   [ -f /opt/etc/crontab ] && sed -i '/keenetic-tailscale-watchdog/d' /opt/etc/crontab
   if [ "$_rm_opkgtun" = 1 ]; then
     ndmc -c "no interface OpkgTun0" >/dev/null 2>&1 && ndmc -c "system configuration save" >/dev/null 2>&1 &&
@@ -1143,10 +1329,10 @@ cmd_uninstall() {
 
 cmd_serve() {
   detect_tailscale; detect_lan; load_config
-  [ -n "$SAVED_LAN_IP" ] && LAN_IP=$SAVED_LAN_IP
+  [ -n "$LAN_IP" ] || LAN_IP=$SAVED_LAN_IP
   [ -n "$TS" ] && [ "$(backend_state)" = Running ] || die "Tailscale не запущен или не зарегистрирован. Запустите: sh $0 install"
   ask LAN_IP "LAN-адрес роутера" "$LAN_IP"; valid_ip "$LAN_IP" || die "Неверный IP"
-  choose_services; apply_services
+  choose_services; apply_services; configure_lan_refresh
   TS_HOSTNAME=${SAVED_HOSTNAME:-${TS_SELF_DNS%%.*}}; TUN_MODE=${SAVED_TUN_MODE:-?}; NF_MODE=${SAVED_NF_MODE:-?}; ADV_ROUTES=$SAVED_ADV_ROUTES
   save_config; print_summary
 }
@@ -1203,7 +1389,7 @@ cmd_install() {
   done
 
   while :; do
-    ask LAN_IP "LAN-адрес роутера" "${SAVED_LAN_IP:-$LAN_IP}"
+    ask LAN_IP "LAN-адрес роутера" "${LAN_IP:-$SAVED_LAN_IP}"
     valid_ip "$LAN_IP" && break; warn "Неверный IPv4-адрес"
     [ "$ASSUME_YES" = 1 ] && die "Неверный LAN IP"
   done
@@ -1342,6 +1528,7 @@ cmd_install() {
   fi
   apply_services
   [ "$DO_WATCHDOG" = 1 ] && install_watchdog
+  configure_lan_refresh
   [ -x /opt/etc/init.d/rc.unslung ] || warn "Не найден /opt/etc/init.d/rc.unslung — автозапуск Entware после перезагрузки под вопросом."
   save_config
   print_summary
@@ -1387,11 +1574,16 @@ main() {
   [ "$OVER_TS" = 1 ] && trap '' HUP
   # Без аргументов и с уже установленным Tailscale — показать меню (удобно при запуске через curl | sh)
   _cmd=$1
+  _interactive_menu=0
   if [ -z "$_cmd" ] && [ "$HAVE_TTY" = 1 ] && [ "$ASSUME_YES" != 1 ] &&
      { [ -x /opt/bin/tailscale ] || [ -x /opt/sbin/tailscaled ] || [ -x /opt/bin/tailscaled ]; }; then
+    _interactive_menu=1
+  fi
+  while :; do
+  if [ "$_interactive_menu" = 1 ]; then
     say ""
     say "Tailscale уже установлен на этом роутере. Что сделать?"
-    say "    1) Установить / перенастроить"
+    say "    ${C_G}1) Установить / перенастроить (рекомендуется)${C_0}"
     say "    2) Перенастроить только проброс сервисов (Serve)"
     say "    3) Показать состояние"
     say "    4) Обновить Tailscale"
@@ -1412,6 +1604,8 @@ main() {
     help|-h|--help) usage ;;
     *) usage; cleanup; exit 1 ;;
   esac
+  [ "$_interactive_menu" = 1 ] || break
+  done
   cleanup
 }
 
