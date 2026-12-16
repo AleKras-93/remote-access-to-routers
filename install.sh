@@ -896,7 +896,7 @@ log=/opt/var/log/keenetic-tailscale-lan-refresh.log
 lock=/tmp/keenetic-tailscale-lan-refresh.lock
 ts=$(command -v tailscale)
 [ -n "$ts" ] || exit 1
-[ -s "$rules" ] || exit 0
+[ -s "$rules" ] || { echo "missing or empty rules: $rules" >>"$log"; exit 1; }
 if ! mkdir "$lock" 2>/dev/null; then
   owner=$(cat "$lock/pid" 2>/dev/null)
   [ -n "$owner" ] || exit 0
@@ -991,12 +991,8 @@ configure_lan_refresh() (
     [ -n "$_rk" ] || continue
     _rh=${_rt#*://}; _rp=${_rh##*:}; _rh=${_rh%:*}
     [ "$_rh" = "$LAN_IP" ] || continue
-    # Never adopt an unrelated existing rule just because its target matches.
-    if ! printf '%s\n' "$SERVE_DONE" | awk -v k="$_rk" -v e="$_re" '$1==k && $2==e{found=1} END{exit !found}' &&
-       ! awk -v k="$_rk" -v e="$_re" -v p="$_rp" '$1==k && $2==e && $3==p{found=1} END{exit !found}' "$WORK/lan-rules"; then
-      [ "$_legacy" = 1 ] || continue
-      case "$_rk:$_re:$_rp" in http:8081:80|http:8082:1000|http:8083:9090|tcp:2222:22) ;; *) continue ;; esac
-    fi
+    # Only explicitly selected rules whose live target exactly matches are tracked.
+    # This also restores tracking when its rules file is missing.
     if [ "$_rk" = http ]; then
       _actual=$(printf '%s' "$_json" | /opt/bin/jq -er --arg p ":$_re" '[.Web // {} | to_entries[] | select(.key | endswith($p)) | .value.Handlers["/"].Proxy] | if length == 1 and .[0] != null then .[0] else error("mapping") end' 2>/dev/null) || continue
       [ "$_actual" = "http://$_rh:$_rp" ] || continue

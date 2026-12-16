@@ -11,6 +11,8 @@ There are no source-code, test, or asset directories at present. Keep new guides
 
 ## Creating and Reviewing Guides
 
+For Keenetic and Headscale setup or troubleshooting, consult `skills/keenetic-headscale/SKILL.md` for the user's environment and known issues.
+
 No build system or automated test suite is configured. When adding or updating a PDF, retain its editable source when available and document the generation method alongside it. Check the final PDF in a viewer, including page breaks, Cyrillic text, command formatting, links, and readability.
 
 For technical instructions, verify commands and URLs against the relevant software versions. Clearly distinguish commands run on a router, a VPS, and a local computer. Do not include real credentials, private keys, or registration tokens.

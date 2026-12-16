@@ -109,6 +109,47 @@ exit 0
         self.assertNotIn("--http=8081", (self.d / "calls").read_text())
         self.assertIn("http 8081 80 192.168.1.1", (self.d / "rules").read_text())
 
+    def test_missing_rules_is_reported(self):
+        (self.d / "rules").unlink()
+        self.assertNotEqual(self.run_helper().returncode, 0)
+        self.assertIn("missing or empty rules", (self.d / "log").read_text())
+
+    def test_selected_existing_rule_recovers_missing_tracking_file(self):
+        source = (ROOT / "install.sh").read_text(encoding="utf-8")
+        function = source.split("configure_lan_refresh() (", 1)[1].split("\n# ------------------------------ Прочее", 1)[0]
+        function = function.replace("/opt/bin/jq", "./jq.exe" if os.name == "nt" else "./jq")
+        function = function.replace("/tmp/keenetic-tailscale-lan-refresh.lock", "./configure-lock")
+        function = function.replace("/opt/bin/serve-lan-refresh.sh", "./legacy-helper")
+        function = function.replace("/opt/var/lib/serve-lan-refresh/last-ip", "./legacy-ip")
+        script = """#!/bin/sh
+WORK=./work
+LAN_RULES=./rules
+LAN_HELPER=./helper
+LAN_CRON_MARK='# keenetic-tailscale-lan-refresh'
+LAN_IP=192.168.1.1
+GREP=grep
+SERVICES='http 8081 http://192.168.1.1:80 Keenetic'
+SERVE_DONE=
+mkdir -p "$WORK"
+detect_lan_cron() { LAN_CRON=busybox; }
+serve_json() { cat config.json; }
+write_lan_helper() { :; }
+lan_crontab() { [ "$1" != -l ] || echo '# existing'; }
+warn() { echo "$*"; }
+ok() { echo "$*"; }
+configure_lan_refresh() (
+""" + function + """
+configure_lan_refresh
+"""
+        (self.d / "rules").unlink()
+        self.write("configure", script)
+        env = dict(os.environ)
+        env["PATH"] = str(Path(SH).parent) + os.pathsep + env.get("PATH", "")
+        result = subprocess.run([SH, "configure"], cwd=self.d, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.d / "rules").exists(), result.stdout + result.stderr)
+        self.assertEqual((self.d / "rules").read_text().strip(), "http 8081 80 192.168.1.1")
+
 
 @unittest.skipUnless(SH, "requires POSIX sh")
 class ServiceSelectionTests(unittest.TestCase):
