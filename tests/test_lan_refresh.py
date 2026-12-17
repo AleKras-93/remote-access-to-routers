@@ -109,6 +109,23 @@ exit 0
         self.assertNotIn("--http=8081", (self.d / "calls").read_text())
         self.assertIn("http 8081 80 192.168.1.1", (self.d / "rules").read_text())
 
+    def test_repeated_conflict_is_logged_once(self):
+        self.config["Web"]["router.example:8082"]["Handlers"]["/"]["Proxy"] = "http://192.168.4.1:1000"
+        self.write("config.json", json.dumps(self.config))
+        for _ in range(3):
+            self.assertEqual(self.run_helper().returncode, 0)
+        log = (self.d / "log").read_text()
+        self.assertEqual(log.count("conflict http :8082"), 2)  # первый прогон + прогон без остальных изменений
+        size = len(log)
+        self.assertEqual(self.run_helper().returncode, 0)
+        self.assertEqual(len((self.d / "log").read_text()), size)
+
+    def test_stale_lock_without_pid_is_recovered(self):
+        (self.d / "lock").mkdir()
+        self.assertEqual(self.run_helper().returncode, 0)
+        self.assertEqual((self.d / "rules").read_text().count("192.168.57.1"), 3)
+        self.assertFalse((self.d / "lock").exists())
+
     def test_missing_rules_is_reported(self):
         (self.d / "rules").unlink()
         self.assertNotEqual(self.run_helper().returncode, 0)

@@ -13,7 +13,7 @@
 #  Скрипт никогда не сохраняет и не выводит в лог ключи, пароли и secret Mihomo.
 # =============================================================================
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.2.0"
 
 # ---- Параметры по умолчанию (можно переопределить переменными окружения) ----
 DEFAULT_HS_URL="https://headscale.tuttamdns.ru"
@@ -40,6 +40,9 @@ LAN_RULES=$CONF_DIR/lan-serve-rules
 LAN_CRON_MARK='# keenetic-tailscale-lan-refresh'
 
 export PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+SELF_URL=https://raw.githubusercontent.com/AleKras-93/remote-access-to-routers/master/install.sh
+# Как подсказывать повторный запуск: при "curl | sh" в $0 нет пути к файлу
+case "$0" in */*.sh|*.sh) SELF="sh $0" ;; *) SELF="curl -fsSL $SELF_URL | sh -s --" ;; esac
 
 # ------------------------------- Вывод ---------------------------------------
 if [ -t 1 ]; then
@@ -870,7 +873,7 @@ http $_nh http://$_h:$_p port_$_p"; _nh=$((_nh + 1)); fi
 
 apply_services() {
   step "Настройка Tailscale Serve"
-  ver_ge "$TS_VER" 1.52 || { err "Tailscale $TS_VER слишком старый для «serve --bg» (нужен ≥ 1.52). Выполните: sh $0 update"; return 1; }
+  ver_ge "$TS_VER" 1.52 || { err "Tailscale $TS_VER слишком старый для «serve --bg» (нужен ≥ 1.52). Выполните: $SELF update"; return 1; }
   if [ -n "$(serve_json | sed 's/[{} \n]//g')" ]; then
     info "Текущая конфигурация Serve:"; "$TS" serve status 2>/dev/null | sed 's/^/    /'
   fi
@@ -894,36 +897,62 @@ export PATH
 rules=/opt/etc/keenetic-tailscale/lan-serve-rules
 log=/opt/var/log/keenetic-tailscale-lan-refresh.log
 lock=/tmp/keenetic-tailscale-lan-refresh.lock
+# Лог пишется только при изменении сообщений и ограничен ~64 КБ: задача
+# запускается каждую минуту, а /opt часто на внутренней флеш-памяти.
+msgs=
+note() { msgs="$msgs$*
+"; }
+flush() {
+  [ -n "$msgs" ] || { rm -f "$log.last"; return 0; }
+  [ "$msgs" = "$(cat "$log.last" 2>/dev/null)
+" ] && return 0
+  printf '%s' "$msgs" >"$log.last"
+  printf '%s' "$msgs" | while IFS= read -r m; do
+    [ -n "$m" ] && printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$m"
+  done >>"$log"
+  if [ "$(wc -c <"$log" 2>/dev/null || echo 0)" -gt 65536 ]; then
+    tail -n 200 "$log" >"$log.tmp" && mv "$log.tmp" "$log"
+  fi
+}
 ts=$(command -v tailscale)
 [ -n "$ts" ] || exit 1
-[ -s "$rules" ] || { echo "missing or empty rules: $rules" >>"$log"; exit 1; }
+[ -s "$rules" ] || { note "missing or empty rules: $rules"; flush; exit 1; }
 if ! mkdir "$lock" 2>/dev/null; then
   owner=$(cat "$lock/pid" 2>/dev/null)
-  [ -n "$owner" ] || exit 0
-  kill -0 "$owner" 2>/dev/null && exit 0
+  [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null && exit 0
+  # Пустой или устаревший lock (прерванный запуск) — снимаем
   rm -f "$lock/pid"
   rmdir "$lock" 2>/dev/null || exit 0
   mkdir "$lock" 2>/dev/null || exit 0
 fi
-trap 'rm -f "$lock/pid"; rmdir "$lock" 2>/dev/null' EXIT HUP INT TERM
+trap 'rm -f "$lock/pid"; rmdir "$lock" 2>/dev/null' EXIT
+trap 'exit 1' HUP INT TERM
 echo $$ >"$lock/pid"
 new=$(ip -4 addr show dev br0 2>/dev/null | awk '$1=="inet"{split($2,a,"/");print a[1];exit}')
 [ -n "$new" ] || exit 0
 while read -r kind ext localport old; do
   [ -n "$kind" ] || continue
   [ "$old" != "$new" ] || continue
-  json=$("$ts" serve status --json 2>/dev/null) || exit 1
+  json=$("$ts" serve status --json 2>/dev/null) || { note "tailscale serve status failed"; break; }
   if [ "$kind" = http ]; then
-    target=$(printf '%s' "$json" | /opt/bin/jq -er --arg p ":$ext" '[.Web // {} | to_entries[] | select(.key | endswith($p)) | .value.Handlers["/"].Proxy] | if length == 1 and .[0] != null then .[0] else error("mapping") end' 2>/dev/null) || { echo "missing or ambiguous http :$ext" >>"$log"; continue; }
-    case "$target" in "http://$old:$localport") ;; "http://$new:$localport") old=$new ;; *) echo "conflict http :$ext" >>"$log"; continue ;; esac
-    [ "$old" = "$new" ] || "$ts" serve --bg --http="$ext" "http://$new:$localport" >>"$log" 2>&1 || continue
+    target=$(printf '%s' "$json" | /opt/bin/jq -er --arg p ":$ext" '[.Web // {} | to_entries[] | select(.key | endswith($p)) | .value.Handlers["/"].Proxy] | if length == 1 and .[0] != null then .[0] else error("mapping") end' 2>/dev/null) || { note "missing or ambiguous http :$ext"; continue; }
+    case "$target" in "http://$old:$localport"|"http://$old:$localport/") ;; "http://$new:$localport"|"http://$new:$localport/") old=$new ;; *) note "conflict http :$ext ($target)"; continue ;; esac
+    if [ "$old" != "$new" ]; then
+      out=$("$ts" serve --bg --http="$ext" "http://$new:$localport" 2>&1) || { note "serve http :$ext failed: $out"; continue; }
+      note "http :$ext $old -> $new"
+    fi
   else
-    target=$(printf '%s' "$json" | /opt/bin/jq -er --arg p "$ext" '.TCP[$p].TCPForward' 2>/dev/null) || { echo "missing tcp :$ext" >>"$log"; continue; }
-    case "$target" in "$old:$localport") ;; "$new:$localport") old=$new ;; *) echo "conflict tcp :$ext" >>"$log"; continue ;; esac
-    [ "$old" = "$new" ] || "$ts" serve --bg --tcp="$ext" "tcp://$new:$localport" >>"$log" 2>&1 || continue
+    target=$(printf '%s' "$json" | /opt/bin/jq -er --arg p "$ext" '.TCP[$p].TCPForward' 2>/dev/null) || { note "missing tcp :$ext"; continue; }
+    case "$target" in "$old:$localport") ;; "$new:$localport") old=$new ;; *) note "conflict tcp :$ext ($target)"; continue ;; esac
+    if [ "$old" != "$new" ]; then
+      out=$("$ts" serve --bg --tcp="$ext" "tcp://$new:$localport" 2>&1) || { note "serve tcp :$ext failed: $out"; continue; }
+      note "tcp :$ext $old -> $new"
+    fi
   fi
   awk -v k="$kind" -v e="$ext" -v n="$new" 'BEGIN{OFS=" "} $1==k && $2==e {$4=n} {print}' "$rules" >"$rules.tmp" && mv "$rules.tmp" "$rules"
 done <"$rules"
+flush
+exit 0
 LAN_HELPER_EOF
   chmod 755 "$LAN_HELPER"
 }
@@ -967,13 +996,27 @@ detect_lan_cron() {
 
 configure_lan_refresh() (
   [ -n "$SERVICES" ] || return 0
-  if [ ! -x /opt/bin/jq ]; then
-    spin_run "Установка jq для обновления Serve" opkg_try install jq || { warn "Автообновление LAN не настроено: jq недоступен."; return 0; }
+  ensure_jq || { warn "Автообновление LAN не настроено: jq недоступен."; return 0; }
+  if ! detect_lan_cron; then
+    if pidof crond cron >/dev/null 2>&1; then
+      warn "Не удалось однозначно определить работающий cron; автообновление LAN не включено."
+      return 0
+    fi
+    ensure_cron && detect_lan_cron ||
+      { warn "Нет работающего cron; автообновление LAN не включено. Повторите: $SELF lan-refresh"; return 0; }
   fi
-  [ -x /opt/bin/jq ] || { warn "Автообновление LAN не настроено: jq недоступен."; return 0; }
-  detect_lan_cron || { warn "Не удалось однозначно определить работающий cron; автообновление LAN не включено."; return 0; }
   _lock=/tmp/keenetic-tailscale-lan-refresh.lock
-  mkdir "$_lock" 2>/dev/null || { warn "Обновление LAN уже выполняется; повторите настройку Serve."; return 0; }
+  _try=0
+  until mkdir "$_lock" 2>/dev/null; do
+    # Lock держит минутная задача (доли секунды) или он остался от прерванного запуска
+    _owner=$(cat "$_lock/pid" 2>/dev/null)
+    if [ "$_try" -ge 3 ] && ! { [ -n "$_owner" ] && kill -0 "$_owner" 2>/dev/null; }; then
+      rm -f "$_lock/pid"; rmdir "$_lock" 2>/dev/null
+    fi
+    _try=$((_try + 1))
+    [ "$_try" -le 10 ] || { warn "Обновление LAN уже выполняется; повторите настройку Serve."; return 0; }
+    sleep 1
+  done
   echo $$ >"$_lock/pid"
   trap 'rm -f "$_lock/pid"; rmdir "$_lock" 2>/dev/null' EXIT
   _json=$(serve_json) || { warn "Не удалось прочитать Serve."; return 0; }
@@ -1016,26 +1059,81 @@ configure_lan_refresh() (
   write_lan_helper
   cp "$WORK/lan-rules" "$LAN_RULES"
   chmod 600 "$LAN_RULES"
+  _legacy_line=
+  [ "$_legacy" = 1 ] && _legacy_line='* * * * * /bin/sh /opt/bin/serve-lan-refresh.sh >> /tmp/serve-lan-refresh.log 2>&1'
+  cron_set_marked "* * * * * /bin/sh $LAN_HELPER $LAN_CRON_MARK" "$LAN_CRON_MARK" "$_legacy_line" ||
+    { warn "Не удалось установить cron для обновления LAN."; return 0; }
+  ok "Обновление LAN-адресов Serve включено раз в минуту."
+)
+
+# Записать в crontab root строку с меткой (старая строка с той же меткой заменяется).
+# $3 — необязательная строка, которую нужно удалить (устаревший механизм).
+cron_set_marked() {
+  _cline=$1; _cmark=$2; _cdrop=$3
   if ! lan_crontab -l >"$WORK/lan-crontab" 2>"$WORK/lan-crontab.err"; then
-    # Proceed only when the scheduler explicitly reports an absent crontab.
+    # Продолжаем, только если планировщик явно сообщает об отсутствии crontab.
     if [ "$LAN_CRON" = busybox ] && [ ! -e /opt/var/spool/cron/crontabs/root ]; then
       : >"$WORK/lan-crontab"
     elif [ "$LAN_CRON" = vixie ] && LC_ALL=C $GREP -qi 'no crontab for' "$WORK/lan-crontab.err"; then
       : >"$WORK/lan-crontab"
     else
       warn "Не удалось прочитать расписание root; задания cron не менялись."
-      return 0
+      return 1
     fi
   fi
-  awk -v line="* * * * * /bin/sh $LAN_HELPER $LAN_CRON_MARK" -v legacy="$_legacy" '
-    $0 == line {next}
-    legacy == 1 && $0 == "* * * * * /bin/sh /opt/bin/serve-lan-refresh.sh >> /tmp/serve-lan-refresh.log 2>&1" {next}
+  awk -v mark="$_cmark" -v drop="$_cdrop" '
+    index($0, mark) {next}
+    drop != "" && $0 == drop {next}
     {print}
   ' "$WORK/lan-crontab" >"$WORK/lan-crontab.new"
-  printf '* * * * * /bin/sh %s %s\n' "$LAN_HELPER" "$LAN_CRON_MARK" >>"$WORK/lan-crontab.new"
-  lan_crontab "$WORK/lan-crontab.new" || { warn "Не удалось установить cron для обновления LAN."; return 0; }
-  ok "Обновление LAN-адресов Serve включено раз в минуту."
-)
+  printf '%s\n' "$_cline" >>"$WORK/lan-crontab.new"
+  lan_crontab "$WORK/lan-crontab.new"
+}
+
+# Удалить из всех известных расписаний строки с меткой — без определения
+# работающего cron, чтобы удаление срабатывало, даже если cron остановлен.
+cron_remove_marked() {
+  _cmark=$1
+  if [ -e "/opt/var/spool/cron/crontabs/root" ] && $GREP -qF "$_cmark" /opt/var/spool/cron/crontabs/root 2>/dev/null; then
+    if [ -x /opt/bin/busybox ] && /opt/bin/busybox crontab -c /opt/var/spool/cron/crontabs -l >"$WORK/rm-cron" 2>/dev/null; then
+      $GREP -vF "$_cmark" "$WORK/rm-cron" >"$WORK/rm-cron.new"
+      /opt/bin/busybox crontab -c /opt/var/spool/cron/crontabs "$WORK/rm-cron.new" 2>/dev/null
+    fi
+    $GREP -qF "$_cmark" /opt/var/spool/cron/crontabs/root 2>/dev/null &&
+      sed -i "\\#$_cmark#d" /opt/var/spool/cron/crontabs/root
+  fi
+  if [ -x /opt/bin/crontab ] && /opt/bin/crontab -l 2>/dev/null | $GREP -qF "$_cmark"; then
+    /opt/bin/crontab -l 2>/dev/null | $GREP -vF "$_cmark" >"$WORK/rm-cron.new"
+    /opt/bin/crontab "$WORK/rm-cron.new" 2>/dev/null
+  fi
+  [ -f /opt/etc/crontab ] && $GREP -qF "$_cmark" /opt/etc/crontab && sed -i "\\#$_cmark#d" /opt/etc/crontab
+  return 0
+}
+
+ensure_jq() {
+  [ -x /opt/bin/jq ] && return 0
+  # Список пакетов может быть не загружен (режимы serve/lan-refresh не делают opkg update)
+  spin_run "Установка jq" opkg_try install jq ||
+    { spin_run "Обновление списка пакетов Entware" opkg update; spin_run "Установка jq" opkg_try install jq; }
+  [ -x /opt/bin/jq ]
+}
+
+# Если cron не запущен вовсе — запустить имеющийся или установить пакет cron.
+ensure_cron() {
+  pidof crond cron >/dev/null 2>&1 && return 0
+  _ci=
+  for _c in /opt/etc/init.d/S*cron*; do [ -x "$_c" ] && { _ci=$_c; break; }; done
+  if [ -z "$_ci" ]; then
+    spin_run "Установка планировщика cron из Entware" opkg_try install cron || return 1
+    for _c in /opt/etc/init.d/S*cron*; do [ -x "$_c" ] && { _ci=$_c; break; }; done
+  fi
+  [ -n "$_ci" ] || { warn "После установки cron не найден init-скрипт /opt/etc/init.d/S*cron*."; return 1; }
+  "$_ci" start >/dev/null 2>&1
+  sleep 2
+  pidof crond cron >/dev/null 2>&1 && { ok "Планировщик cron запущен ($_ci)"; return 0; }
+  warn "cron не запустился ($_ci start)."
+  return 1
+}
 
 # ------------------------------ Прочее ---------------------------------------
 install_watchdog() {
@@ -1045,18 +1143,18 @@ install_watchdog() {
 pidof tailscaled >/dev/null 2>&1 || $INIT start >/dev/null 2>&1
 EOF
   chmod 755 "$WATCHDOG"
-  if [ -d /opt/etc/cron.5mins ]; then
+  # Тот же планировщик, что и для обновления LAN: /opt/etc/crontab и cron.5mins
+  # читаются не каждым cron (BusyBox crond берёт задания из spool).
+  ensure_cron
+  if detect_lan_cron && cron_set_marked "*/5 * * * * /bin/sh $WATCHDOG # keenetic-tailscale-watchdog" "# keenetic-tailscale-watchdog"; then
+    rm -f /opt/etc/cron.5mins/keenetic-tailscale-watchdog
+    [ -f /opt/etc/crontab ] && sed -i '/keenetic-tailscale-watchdog/d' /opt/etc/crontab
+  elif [ -d /opt/etc/cron.5mins ]; then
     ln -sf "$WATCHDOG" /opt/etc/cron.5mins/keenetic-tailscale-watchdog
   elif [ -f /opt/etc/crontab ]; then
     $GREP -q keenetic-tailscale-watchdog /opt/etc/crontab || echo "*/5 * * * * root $WATCHDOG" >>/opt/etc/crontab
   else
-    spin_run "Установка пакета cron для watchdog" opkg_try install cron
-    if [ -f /opt/etc/crontab ]; then
-      $GREP -q keenetic-tailscale-watchdog /opt/etc/crontab || echo "*/5 * * * * root $WATCHDOG" >>/opt/etc/crontab
-      for _c in /opt/etc/init.d/S*cron*; do [ -x "$_c" ] && "$_c" restart >/dev/null 2>&1; done
-    else
-      warn "cron не установился — watchdog создан, но не подключён."; return 0
-    fi
+    warn "cron недоступен — watchdog создан, но не подключён."; return 0
   fi
   ok "Watchdog: проверка каждые 5 минут ($WATCHDOG)"
 }
@@ -1192,6 +1290,7 @@ cmd_status() {
   say "    Состояние: ${TS_STATE:-?}  IP: ${TS_SELF_IP:--}  имя: ${TS_SELF_DNS:--}"
   say "    Сервер:   ${TS_CONTROL:--}"
   [ -n "$TS" ] && [ "$TSD_COUNT" -gt 0 ] && { say "    Serve:"; "$TS" serve status 2>&1 | sed 's/^/      /'; }
+  lan_refresh_status
 }
 
 cmd_doctor() {
@@ -1261,11 +1360,11 @@ cmd_uninstall() {
   [ -n "$_hooks" ] && say "      хуки KeeneticOS: $_hooks"
   [ -n "$_dirs" ]  && say "      данные/настройки:$_dirs"
   [ -n "$TSD_PIDS" ] && say "      процессы:       tailscaled ($TSD_PIDS), интерфейс tailscale0, правила Serve"
-  say "      watchdog и записи cron keenetic-tailscale, лог $LOG"
+  say "      watchdog, автообновление LAN-адреса и их задачи cron, лог $LOG"
   [ "$_opkgtun" = 1 ] && say "      (по вопросу) интерфейс OpkgTun0 в KeeneticOS"
   [ "$_swap" = 1 ]    && say "      (по вопросу) swap-файл /opt/swapfile"
   _sdirs=$(echo "$_dirs" | tr ' ' '\n' | $GREP -v "^$CONF_DIR\$" | tr '\n' ' ' | tr -d ' ')
-  if [ -z "$_pkg$_bins$_inits$_sdirs$TSD_PIDS" ]; then
+  if [ -z "$_pkg$_bins$_inits$_sdirs$TSD_PIDS" ] && [ ! -e "$LAN_HELPER" ]; then
     rm -rf "$CONF_DIR"; ok "Tailscale не найден — удалять нечего."; return 0
   fi
   [ "$OVER_TS" = 1 ] && warn "Вы подключены через Tailscale: SSH-сессия оборвётся, но удаление завершится в фоне (лог: $LOG)."
@@ -1290,11 +1389,12 @@ cmd_uninstall() {
   [ -n "$_inits" ] && rm -f $_inits
   [ -n "$_hooks" ] && rm -rf $_hooks
   rm -f "$WATCHDOG" /opt/etc/cron.5mins/keenetic-tailscale-watchdog
-  if detect_lan_cron && lan_crontab -l >"$WORK/lan-crontab" 2>/dev/null; then
-    awk -v line="* * * * * /bin/sh $LAN_HELPER $LAN_CRON_MARK" '$0 != line {print}' "$WORK/lan-crontab" >"$WORK/lan-crontab.new"
-    lan_crontab "$WORK/lan-crontab.new" || warn "Не удалось удалить задачу обновления LAN из cron."
-  fi
-  rm -f "$LAN_HELPER"
+  # Задачи cron удаляем по меткам из всех расписаний, даже если cron сейчас не запущен:
+  # иначе осталась бы минутная задача, вызывающая удалённый скрипт.
+  cron_remove_marked "$LAN_CRON_MARK"
+  cron_remove_marked "# keenetic-tailscale-watchdog"
+  rm -f "$LAN_HELPER" /opt/var/log/keenetic-tailscale-lan-refresh.log /opt/var/log/keenetic-tailscale-lan-refresh.log.last
+  rm -rf /tmp/keenetic-tailscale-lan-refresh.lock
   [ -f /opt/etc/crontab ] && sed -i '/keenetic-tailscale-watchdog/d' /opt/etc/crontab
   if [ "$_rm_opkgtun" = 1 ]; then
     ndmc -c "no interface OpkgTun0" >/dev/null 2>&1 && ndmc -c "system configuration save" >/dev/null 2>&1 &&
@@ -1314,6 +1414,8 @@ cmd_uninstall() {
   $GREP -l 'tailscale' /opt/etc/init.d/S* >/dev/null 2>&1 && _left="$_left init-скрипт"
   opkg status tailscale 2>/dev/null | $GREP -q '^Package' && _left="$_left пакет-opkg"
   ip link show tailscale0 >/dev/null 2>&1 && _left="$_left tailscale0"
+  [ -e "$LAN_HELPER" ] && _left="$_left $LAN_HELPER"
+  { [ -f /opt/var/spool/cron/crontabs/root ] && $GREP -qF keenetic-tailscale /opt/var/spool/cron/crontabs/root; } && _left="$_left задача-cron"
   if [ -z "$_left" ]; then ok "Tailscale полностью удалён из Entware."
   else warn "Остались:$_left"; fi
   say ""
@@ -1323,10 +1425,114 @@ cmd_uninstall() {
   say "      sudo headscale nodes delete -i <ID>"
 }
 
+# Состояние автообновления LAN-адреса (для status/doctor и после доустановки)
+lan_refresh_status() {
+  _br0=$(ip -4 addr show dev br0 2>/dev/null | awk '$1=="inet"{split($2,a,"/");print a[1];exit}')
+  if [ ! -f "$LAN_HELPER" ]; then
+    say "    Автообновление LAN: не установлено (доустановка: $SELF lan-refresh)"
+    return 0
+  fi
+  _cron="НЕТ задачи cron"
+  if pidof crond cron >/dev/null 2>&1; then
+    detect_lan_cron >/dev/null 2>&1 && lan_crontab -l 2>/dev/null | $GREP -qF "$LAN_CRON_MARK" && _cron="cron: $LAN_CRON, раз в минуту"
+  else
+    _cron="cron НЕ запущен"
+  fi
+  say "    Автообновление LAN: установлено, $_cron, адрес br0: ${_br0:-?}"
+  if [ -s "$LAN_RULES" ]; then
+    while read -r _k _e _p _h; do
+      _m=; [ "$_h" = "$_br0" ] || _m="  <-- ожидает обновления"
+      say "      $_k :$_e → $_h:$_p$_m"
+    done <"$LAN_RULES"
+  else
+    say "      файл правил $LAN_RULES отсутствует или пуст"
+  fi
+  if [ -s /opt/var/log/keenetic-tailscale-lan-refresh.log ]; then
+    say "      последние записи журнала:"
+    tail -n 5 /opt/var/log/keenetic-tailscale-lan-refresh.log | sed 's/^/        /'
+  fi
+}
+
+# Доустановка автообновления LAN-адреса на роутер, где Tailscale и Serve уже
+# настроены (установщиком 1.0/1.1 или вручную по runbook). Заодно предлагает
+# исправить правила, которые уже указывают на прежний LAN-адрес роутера.
+cmd_lan_refresh() {
+  detect_tailscale; detect_lan; load_config
+  [ -n "$LAN_IP" ] || LAN_IP=$SAVED_LAN_IP
+  [ -n "$TS" ] || die "Tailscale не установлен. Установка: $SELF install"
+  [ "$(backend_state)" = Running ] || die "Tailscale не подключён (состояние: ${TS_STATE:-?}). Проверьте: $SELF status"
+  ver_ge "$TS_VER" 1.52 || die "Tailscale $TS_VER слишком старый для Serve (нужен ≥ 1.52). Обновите: $SELF update"
+  step "Автообновление LAN-адреса в правилах Serve"
+  while :; do
+    ask LAN_IP "Текущий LAN-адрес роутера (br0)" "$LAN_IP"
+    valid_ip "$LAN_IP" && break; warn "Неверный IPv4-адрес"
+    [ "$ASSUME_YES" = 1 ] && die "Неверный LAN IP"
+  done
+  ensure_jq || die "Не удалось установить jq (opkg install jq)."
+  scan_ports
+  _local_ips=" $(ip -4 addr 2>/dev/null | awk '$1=="inet"{split($2,a,"/");printf "%s ",a[1]}')"
+  serve_json | /opt/bin/jq -r '
+    (.Web // {} | to_entries[] | (.key | split(":") | last) as $e
+      | (.value.Handlers["/"].Proxy // empty) | select(startswith("http://"))
+      | ltrimstr("http://") | rtrimstr("/") | split(":") | select(length == 2)
+      | "http \($e) \(.[0]) \(.[1])"),
+    (.TCP // {} | to_entries[] | .key as $e | (.value.TCPForward // empty)
+      | split(":") | select(length == 2) | "tcp \($e) \(.[0]) \(.[1])")' >"$WORK/serve-rules" 2>/dev/null
+  if [ ! -s "$WORK/serve-rules" ]; then
+    warn "В Serve нет правил с проксированием на IPv4-адрес. Настройте проброс: $SELF serve"
+    return 0
+  fi
+  info "Текущие правила Serve:"
+  "$TS" serve status 2>/dev/null | sed 's/^/    /'
+  SERVICES=
+  while read -r _k _e _h _p; do
+    valid_ip "$_h" || continue
+    case "$_h" in 127.*) continue ;; esac
+    if [ "$_h" = "$LAN_IP" ]; then
+      SERVICES="$SERVICES
+$_k $_e $_k://$_h:$_p port_$_e"
+      continue
+    fi
+    case "$_local_ips" in *" $_h "*) continue ;; esac   # другой интерфейс роутера (гостевая сеть и т.п.)
+    # Адрес не принадлежит роутеру: это прежний LAN-адрес или другое устройство в сети (NAS, камера)
+    _dflt=n
+    port_listening "$_p" && [ "$(port_target_host "$_p")" = "$LAN_IP" ] && _dflt=y
+    warn "Правило :$_e ($_k) ведёт на $_h:$_p — этого адреса на роутере нет."
+    [ "$_dflt" = y ] && say "    На роутере порт $_p слушается — похоже, это прежний адрес роутера."
+    [ "$_dflt" = n ] && say "    Порт $_p на роутере не слушается — возможно, это другое устройство в сети; тогда не меняйте."
+    if yesno "  Перенаправить :$_e на $LAN_IP:$_p?" "$_dflt"; then
+      if "$TS" serve --bg --"$_k"="$_e" "$_k://$LAN_IP:$_p" >"$WORK/serve.out" 2>&1; then
+        ok ":$_e → $_k://$LAN_IP:$_p"
+        SERVICES="$SERVICES
+$_k $_e $_k://$LAN_IP:$_p port_$_e"
+      else
+        err "Не удалось изменить правило :$_e"; sed 's/^/    /' "$WORK/serve.out"
+      fi
+    fi
+  done <"$WORK/serve-rules"
+  rm -f "$WORK/serve-rules"
+  SERVICES=$(echo "$SERVICES" | sed '/^$/d')
+  if [ -z "$SERVICES" ]; then
+    warn "Нет правил Serve, ведущих на $LAN_IP — отслеживать нечего. Настройте проброс: $SELF serve"
+    return 0
+  fi
+  say "    Будут отслеживаться:"
+  echo "$SERVICES" | awk '{printf "      :%s → %s\n", $2, $3}'
+  configure_lan_refresh
+  # Сразу один прогон, чтобы проверить работу задачи
+  [ -f "$LAN_HELPER" ] && [ -s "$LAN_RULES" ] && /bin/sh "$LAN_HELPER"
+  step "Результат"
+  lan_refresh_status
+  case "$(lan_refresh_status 2>/dev/null | head -n1)" in
+    *"раз в минуту"*) ok "Готово: при смене LAN-адреса правила Serve обновятся в течение минуты." ;;
+    *) warn "Автообновление не активно — см. сообщения выше." ;;
+  esac
+}
+
 cmd_serve() {
   detect_tailscale; detect_lan; load_config
   [ -n "$LAN_IP" ] || LAN_IP=$SAVED_LAN_IP
-  [ -n "$TS" ] && [ "$(backend_state)" = Running ] || die "Tailscale не запущен или не зарегистрирован. Запустите: sh $0 install"
+  [ -n "$TS" ] && [ "$(backend_state)" = Running ] || die "Tailscale не запущен или не зарегистрирован. Запустите: $SELF install"
   ask LAN_IP "LAN-адрес роутера" "$LAN_IP"; valid_ip "$LAN_IP" || die "Неверный IP"
   choose_services; apply_services; configure_lan_refresh
   TS_HOSTNAME=${SAVED_HOSTNAME:-${TS_SELF_DNS%%.*}}; TUN_MODE=${SAVED_TUN_MODE:-?}; NF_MODE=${SAVED_NF_MODE:-?}; ADV_ROUTES=$SAVED_ADV_ROUTES
@@ -1520,7 +1726,7 @@ cmd_install() {
       if yesno "Перерегистрировать узел (IP может смениться)?" n; then ts_register || die "Регистрация не выполнена."; fi
     }
   else
-    ts_register || die "Регистрация не выполнена. Повторите: sh $0 install"
+    ts_register || die "Регистрация не выполнена. Повторите: $SELF install"
   fi
   apply_services
   [ "$DO_WATCHDOG" = 1 ] && install_watchdog
@@ -1540,6 +1746,7 @@ keenetic-tailscale $SCRIPT_VERSION
   status     краткое состояние
   doctor     полная диагностика без секретов (для отправки в поддержку/нейросети)
   update     обновить Tailscale (opkg или статическая сборка) с откатом при сбое
+  lan-refresh  доустановить автообновление LAN-адреса в правилах Serve (для уже настроенных роутеров)
   uninstall  полностью удалить Tailscale из Entware (пакет, бинарники, автозапуск, данные, watchdog)
 Через curl:  curl -fsSL <url>/install.sh | sh -s -- uninstall
 Переменные: HS_URL, HS_USER, TS_DOMAIN, TS_AUTHKEY, ASSUME_YES=1, TS_TRACK=stable|unstable,
@@ -1585,10 +1792,11 @@ main() {
     say "    4) Обновить Tailscale"
     say "    5) Полностью удалить Tailscale из Entware"
     say "    6) Диагностика"
+    say "    7) Автообновление LAN-адреса (доустановка / исправить после смены адреса)"
     say "    0) Выход"
-    ask_choice _mi "Пункт" 1 "0 1 2 3 4 5 6"
+    ask_choice _mi "Пункт" 1 "0 1 2 3 4 5 6 7"
     case "$_mi" in 1) _cmd=install ;; 2) _cmd=serve ;; 3) _cmd=status ;; 4) _cmd=update ;;
-                   5) _cmd=uninstall ;; 6) _cmd=doctor ;; 0) cleanup; exit 0 ;; esac
+                   5) _cmd=uninstall ;; 6) _cmd=doctor ;; 7) _cmd=lan-refresh ;; 0) cleanup; exit 0 ;; esac
   fi
   case "${_cmd:-install}" in
     install)   detect_fetch; cmd_install ;;
@@ -1596,7 +1804,8 @@ main() {
     status)    cmd_status ;;
     doctor)    detect_fetch; cmd_doctor ;;
     update)    detect_fetch; cmd_update ;;
-    uninstall|purge|remove) cmd_uninstall ;;
+    uninstall|purge|remove) cmd_uninstall; _interactive_menu=0 ;;
+    lan-refresh|lan) cmd_lan_refresh ;;
     help|-h|--help) usage ;;
     *) usage; cleanup; exit 1 ;;
   esac
