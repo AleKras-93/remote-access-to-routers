@@ -204,6 +204,38 @@ printf '%s\n' "$SERVICES"
             self.assertIn(expected, result.stdout)
         self.assertIn("tcp://192.168.1.1:22", result.stdout)
 
+    def test_target_host_uses_loopback_only_for_wildcard_listeners(self):
+        # Вывод netstat с реального Keenetic (moy-router-1011): веб-интерфейс слушает
+        # отдельные адреса и отвечает 403 на 127.0.0.1, остальные сервисы — все адреса.
+        netstat = """tcp        0      0 100.100.216.7:80        0.0.0.0:*               LISTEN      653/null
+tcp        0      0 10.1.30.1:80            0.0.0.0:*               LISTEN      653/null
+tcp        0      0 127.0.0.1:80            0.0.0.0:*               LISTEN      653/null
+tcp        0      0 192.168.3.1:80          0.0.0.0:*               LISTEN      653/null
+tcp        0      0 0.0.0.0:22              0.0.0.0:*               LISTEN      585/dropbear
+tcp        0      0 0.0.0.0:222             0.0.0.0:*               LISTEN      672/dropbear
+tcp        0      0 0.0.0.0:1000            0.0.0.0:*               LISTEN      14844/xkeen-ui
+tcp        0      0 2001:2::c633:640b:80    :::*                    LISTEN      653/null
+tcp        0      0 :::222                  :::*                    LISTEN      672/dropbear
+tcp        0      0 :::9090                 :::*                    LISTEN      30547/mihomo
+tcp        0      0 127.0.0.1:7000          0.0.0.0:*               LISTEN      1/x
+"""
+        source = (ROOT / "install.sh").read_text(encoding="utf-8")
+        funcs = ""
+        for name in ("scan_ports() {", "port_target_host() {"):
+            funcs += name + source.split("\n" + name, 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "ns.txt").write_text(netstat, encoding="utf-8")
+            funcs = funcs.replace("(netstat -lntp 2>/dev/null || netstat -lnt 2>/dev/null)", "cat ns.txt")
+            script = funcs + "LAN_IP=192.168.3.1\nscan_ports\nfor p in 80 1000 222 22 9090 7000 3000; do echo \"$p $(port_target_host $p)\"; done\n"
+            (d / "t.sh").write_text(script, encoding="utf-8", newline="\n")
+            result = subprocess.run([SH, "t.sh"], cwd=d, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        got = dict(line.split() for line in result.stdout.splitlines())
+        self.assertEqual(got, {"80": "192.168.3.1", "1000": "127.0.0.1", "222": "127.0.0.1",
+                               "22": "127.0.0.1", "9090": "127.0.0.1", "7000": "127.0.0.1",
+                               "3000": "192.168.3.1"})
+
     def test_menu_returns_after_status_and_explicit_status_runs_once(self):
         source = (ROOT / "install.sh").read_text(encoding="utf-8")
         main = source.split("\nmain() {", 1)[1].rsplit('\nmain "$@"', 1)[0]

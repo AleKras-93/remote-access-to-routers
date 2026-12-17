@@ -13,7 +13,7 @@
 #  Скрипт никогда не сохраняет и не выводит в лог ключи, пароли и secret Mihomo.
 # =============================================================================
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.2.1"
 
 # ---- Параметры по умолчанию (можно переопределить переменными окружения) ----
 DEFAULT_HS_URL="https://headscale.tuttamdns.ru"
@@ -379,15 +379,30 @@ scan_ports() {
     $1 ~ /^tcp/ && $6=="LISTEN" {
       n=split($4,a,":"); p=a[n]; addr=substr($4,1,length($4)-length(p)-1);
       prog=($7=="" ? "-" : $7); sub(/^[0-9]+\//,"",prog);
-      print p" "addr" "prog }' | sort -n -u -k1,1)
+      if (!(p in A)) { A[p]=addr; P[p]=prog } else if (index(","A[p]",", ","addr",")==0) A[p]=A[p]","addr }
+    END { for (p in A) print p" "A[p]" "P[p] }' | sort -n -k1,1)
 }
 
 port_listening() { echo "$LISTEN_TABLE" | awk -v p="$1" '$1==p{f=1} END{exit !f}'; }
 port_prog()      { echo "$LISTEN_TABLE" | awk -v p="$1" '$1==p{print $3; exit}'; }
 # Куда проксировать: если сервис слушает только 127.0.0.1 — на него, иначе на LAN IP
+# Сервис на всех адресах (0.0.0.0 / ::) доступен через 127.0.0.1 — такое правило Serve
+# не зависит от смены LAN-адреса. Веб-интерфейс Keenetic слушает отдельные адреса
+# и на 127.0.0.1 отвечает 403, поэтому для него остаётся LAN-адрес.
+# Второй аргумент "http": адрес 127.0.0.1 выбирается, только если сервис на нём
+# действительно отвечает (не 403 и не ошибка соединения).
 port_target_host() {
-  _addr=$(echo "$LISTEN_TABLE" | awk -v p="$1" '$1==p{print $2; exit}')
-  case "$_addr" in 127.*|::1) echo 127.0.0.1 ;; *) echo "$LAN_IP" ;; esac
+  _addrs=",$(echo "$LISTEN_TABLE" | awk -v p="$1" '$1==p{print $2; exit}'),"
+  case "$_addrs" in
+    *,0.0.0.0,*|*,::,*|*,\*,*)
+      if [ "$2" = http ] && [ -n "$FETCH" ]; then
+        case "$(http_code "http://127.0.0.1:$1/")" in 000|403|"") echo "$LAN_IP"; return ;; esac
+      fi
+      echo 127.0.0.1 ;;
+    *",$LAN_IP,"*) echo "$LAN_IP" ;;
+    *,127.*|*,::1,*) echo 127.0.0.1 ;;
+    *) echo "$LAN_IP" ;;
+  esac
 }
 
 detect_proxy_stack() {
@@ -806,10 +821,10 @@ choose_services() {
       warn "Порт — число от 1 до 65535"
       { [ "$ASSUME_YES" = 1 ] || [ "$HAVE_TTY" != 1 ]; } && return 1
     done
-    SERVICES="http 8081 http://$(port_target_host 80):80 Keenetic
-http 8082 http://$(port_target_host 1000):1000 XKeenUI
+    SERVICES="http 8081 http://$(port_target_host 80 http):80 Keenetic
+http 8082 http://$(port_target_host 1000 http):1000 XKeenUI
 tcp 2222 tcp://$(port_target_host "$_simple_ssh"):$_simple_ssh SSH_Entware
-http 8083 http://$(port_target_host 9090):9090 Mihomo/Zashboard"
+http 8083 http://$(port_target_host 9090 http):9090 Mihomo/Zashboard"
     for _p in 80 1000 "$_simple_ssh" 9090; do
       port_listening "$_p" || warn "Порт $_p сейчас не слушается; правило будет создано заранее."
     done
@@ -827,7 +842,7 @@ http 8083 http://$(port_target_host 9090):9090 Mihomo/Zashboard"
         { [ "$ASSUME_YES" = 1 ] || [ "$HAVE_TTY" != 1 ]; } && return
       done
       port_listening "$_lp" || warn "  На порту $_lp сейчас ничего не слушает — правило будет создано, но может не работать."
-      _h=$(port_target_host "$_lp")
+      _h=$(port_target_host "$_lp" "$1")
       if [ "$1" = http ]; then _tgt="http://$_h:$_lp"; else _tgt="tcp://$_h:$_lp"; fi
       SERVICES="$SERVICES
 $1 $3 $_tgt $(echo "$4" | tr ' ' '_')"
@@ -860,7 +875,7 @@ $1 $3 $_tgt $(echo "$4" | tr ' ' '_')"
       for _item in $(echo "$_extra" | tr ',' ' '); do
         _p=${_item%%:*}; _k=${_item#*:}; [ "$_k" = "$_item" ] && _k=http
         valid_port "$_p" || { warn "Пропускаю «$_item»"; continue; }
-        _h=$(port_target_host "$_p")
+        _h=$(port_target_host "$_p" "$_k")
         if [ "$_k" = tcp ]; then SERVICES="$SERVICES
 tcp $_nt tcp://$_h:$_p port_$_p"; _nt=$((_nt + 1))
         else SERVICES="$SERVICES
@@ -1123,6 +1138,27 @@ ensure_cron() {
   pidof crond cron >/dev/null 2>&1 && return 0
   _ci=
   for _c in /opt/etc/init.d/S*cron*; do [ -x "$_c" ] && { _ci=$_c; break; }; done
+  if [ -z "$_ci" ] && [ -x /opt/sbin/crond ] && [ "$(readlink -f /opt/sbin/crond 2>/dev/null)" = /opt/bin/busybox ] &&
+     /opt/bin/busybox --list 2>/dev/null | $GREP -qx crond; then
+    # В Entware уже есть BusyBox crond (/opt/sbin/crond -> busybox), но он не запускается.
+    # Создаём для него автозапуск вместо установки отдельного пакета.
+    _ci=/opt/etc/init.d/S10crond
+    cat >"$_ci" <<'CRON_EOF'
+#!/bin/sh
+# kts-crond: BusyBox crond, автозапуск создан установщиком remote-access-to-routers
+ENABLED=yes
+PROCS=crond
+ARGS="-c /opt/var/spool/cron/crontabs"
+PREARGS=""
+PRECMD="mkdir -p /opt/var/spool/cron/crontabs"
+DESC=$PROCS
+PATH=/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+. /opt/etc/init.d/rc.func
+CRON_EOF
+    chmod 755 "$_ci"
+    info "Создан автозапуск BusyBox crond: $_ci"
+  fi
   if [ -z "$_ci" ]; then
     spin_run "Установка планировщика cron из Entware" opkg_try install cron || return 1
     for _c in /opt/etc/init.d/S*cron*; do [ -x "$_c" ] && { _ci=$_c; break; }; done
@@ -1393,6 +1429,12 @@ cmd_uninstall() {
   # иначе осталась бы минутная задача, вызывающая удалённый скрипт.
   cron_remove_marked "$LAN_CRON_MARK"
   cron_remove_marked "# keenetic-tailscale-watchdog"
+  if [ -f /opt/etc/init.d/S10crond ] && $GREP -q '^# kts-crond' /opt/etc/init.d/S10crond &&
+     ! $GREP -Evq '^[[:space:]]*(#|$)' /opt/var/spool/cron/crontabs/root 2>/dev/null; then
+    /opt/etc/init.d/S10crond stop >/dev/null 2>&1
+    rm -f /opt/etc/init.d/S10crond
+    info "Автозапуск crond, созданный установщиком, удалён (других заданий cron нет)."
+  fi
   rm -f "$LAN_HELPER" /opt/var/log/keenetic-tailscale-lan-refresh.log /opt/var/log/keenetic-tailscale-lan-refresh.log.last
   rm -rf /tmp/keenetic-tailscale-lan-refresh.lock
   [ -f /opt/etc/crontab ] && sed -i '/keenetic-tailscale-watchdog/d' /opt/etc/crontab
@@ -1484,36 +1526,53 @@ cmd_lan_refresh() {
   fi
   info "Текущие правила Serve:"
   "$TS" serve status 2>/dev/null | sed 's/^/    /'
-  SERVICES=
+  SERVICES=; _loop_n=0
   while read -r _k _e _h _p; do
     valid_ip "$_h" || continue
     case "$_h" in 127.*) continue ;; esac
-    if [ "$_h" = "$LAN_IP" ]; then
+    _best=$(port_target_host "$_p" "$_k")
+    if [ "$_h" != "$LAN_IP" ]; then
+      case "$_local_ips" in *" $_h "*) continue ;; esac   # другой интерфейс роутера (гостевая сеть и т.п.)
+      # Адрес не принадлежит роутеру: это прежний LAN-адрес или другое устройство в сети (NAS, камера)
+      warn "Правило :$_e ($_k) ведёт на $_h:$_p — этого адреса на роутере нет."
+      if port_listening "$_p"; then
+        _dflt=y; say "    На роутере порт $_p слушается — похоже, это прежний адрес роутера."
+      else
+        _dflt=n; say "    Порт $_p на роутере не слушается — возможно, это другое устройство в сети; тогда не меняйте."
+      fi
+    elif [ "$_best" = 127.0.0.1 ]; then
+      # Сервис слушает все адреса: через 127.0.0.1 правило переживёт смену LAN-адреса
+      _dflt=y
+      if [ "$_k" = http ]; then
+        _code=$(http_code "http://127.0.0.1:$_p/")
+        case "$_code" in 000|403|"") _dflt=n ;; esac
+      fi
+      [ "$_dflt" = y ] || { SERVICES="$SERVICES
+$_k $_e $_k://$_h:$_p port_$_e"; continue; }
+      info "Сервис на порту $_p слушает все адреса: правило :$_e можно направить на 127.0.0.1 — тогда смена LAN-адреса его не затронет."
+    else
       SERVICES="$SERVICES
 $_k $_e $_k://$_h:$_p port_$_e"
       continue
     fi
-    case "$_local_ips" in *" $_h "*) continue ;; esac   # другой интерфейс роутера (гостевая сеть и т.п.)
-    # Адрес не принадлежит роутеру: это прежний LAN-адрес или другое устройство в сети (NAS, камера)
-    _dflt=n
-    port_listening "$_p" && [ "$(port_target_host "$_p")" = "$LAN_IP" ] && _dflt=y
-    warn "Правило :$_e ($_k) ведёт на $_h:$_p — этого адреса на роутере нет."
-    [ "$_dflt" = y ] && say "    На роутере порт $_p слушается — похоже, это прежний адрес роутера."
-    [ "$_dflt" = n ] && say "    Порт $_p на роутере не слушается — возможно, это другое устройство в сети; тогда не меняйте."
-    if yesno "  Перенаправить :$_e на $LAN_IP:$_p?" "$_dflt"; then
-      if "$TS" serve --bg --"$_k"="$_e" "$_k://$LAN_IP:$_p" >"$WORK/serve.out" 2>&1; then
-        ok ":$_e → $_k://$LAN_IP:$_p"
-        SERVICES="$SERVICES
-$_k $_e $_k://$LAN_IP:$_p port_$_e"
+    _new=$_best; [ "$_dflt" = y ] || _new=$LAN_IP
+    if yesno "  Перенаправить :$_e на $_new:$_p?" "$_dflt"; then
+      if "$TS" serve --bg --"$_k"="$_e" "$_k://$_new:$_p" >"$WORK/serve.out" 2>&1; then
+        ok ":$_e → $_k://$_new:$_p"
+        _h=$_new; _loop_n=$((_loop_n + 1))
       else
         err "Не удалось изменить правило :$_e"; sed 's/^/    /' "$WORK/serve.out"
       fi
     fi
+    # Отслеживаются только правила на LAN-адрес; на 127.0.0.1 обновлять нечего
+    [ "$_h" = "$LAN_IP" ] && SERVICES="$SERVICES
+$_k $_e $_k://$_h:$_p port_$_e"
   done <"$WORK/serve-rules"
   rm -f "$WORK/serve-rules"
   SERVICES=$(echo "$SERVICES" | sed '/^$/d')
   if [ -z "$SERVICES" ]; then
-    warn "Нет правил Serve, ведущих на $LAN_IP — отслеживать нечего. Настройте проброс: $SELF serve"
+    if [ "$_loop_n" -gt 0 ]; then ok "Все правила Serve ведут на 127.0.0.1 — смена LAN-адреса им не страшна, автообновление не требуется."
+    else warn "Нет правил Serve, ведущих на $LAN_IP — отслеживать нечего. Настройте проброс: $SELF serve"; fi
     return 0
   fi
   say "    Будут отслеживаться:"
@@ -1800,12 +1859,12 @@ main() {
   fi
   case "${_cmd:-install}" in
     install)   detect_fetch; cmd_install ;;
-    serve)     cmd_serve ;;
+    serve)     detect_fetch; cmd_serve ;;
     status)    cmd_status ;;
     doctor)    detect_fetch; cmd_doctor ;;
     update)    detect_fetch; cmd_update ;;
     uninstall|purge|remove) cmd_uninstall; _interactive_menu=0 ;;
-    lan-refresh|lan) cmd_lan_refresh ;;
+    lan-refresh|lan) detect_fetch; cmd_lan_refresh ;;
     help|-h|--help) usage ;;
     *) usage; cleanup; exit 1 ;;
   esac
